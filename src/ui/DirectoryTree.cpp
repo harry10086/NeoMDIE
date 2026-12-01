@@ -23,6 +23,9 @@ DirectoryTree::~DirectoryTree() {
 }
 
 void DirectoryTree::FreeAllNodeData() {
+  m_stickyItems.clear();
+  m_stickyHoverIdx = -1;
+  if (m_hwndSticky) ShowWindow(m_hwndSticky, SW_HIDE);
   for (auto *p : m_nodeDataList) {
     delete p;
   }
@@ -58,6 +61,21 @@ HWND DirectoryTree::Create(HWND hwndParent, int id) {
                     (UINT_PTR)this, (DWORD_PTR)this);
   SetWindowSubclass(m_hwnd, DirectoryTree::TreeSubclassProc, (UINT_PTR)this,
                     (DWORD_PTR)this);
+
+  WNDCLASSEXW stWc = { sizeof(stWc) };
+  if (!GetClassInfoExW(hInst, L"NeoMDIE_TreeStickyHeader", &stWc)) {
+    stWc.style = CS_HREDRAW | CS_VREDRAW;
+    stWc.lpfnWndProc = DirectoryTree::StickyWndProc;
+    stWc.hInstance = hInst;
+    stWc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    stWc.lpszClassName = L"NeoMDIE_TreeStickyHeader";
+    RegisterClassExW(&stWc);
+  }
+  m_hwndSticky = CreateWindowExW(
+      0, L"NeoMDIE_TreeStickyHeader", L"",
+      WS_CHILD | WS_CLIPSIBLINGS,
+      0, 0, 0, 0,
+      hwndParent, nullptr, hInst, this);
 
   // Register Drag & Drop
   m_pDropTarget = new DropTarget(
@@ -671,6 +689,7 @@ void DirectoryTree::ApplyTheme() {
                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                    SWP_NOACTIVATE);
   InvalidateRect(m_hwnd, nullptr, TRUE);
+  if (m_hwndSticky) InvalidateRect(m_hwndSticky, nullptr, FALSE);
 }
 
 void DirectoryTree::ApplyViewMetrics() {
@@ -713,11 +732,17 @@ void DirectoryTree::ApplyViewMetrics() {
   TreeView_SetItemHeight(m_hwnd, itemH);
 
   InvalidateRect(m_hwnd, nullptr, TRUE);
+  if (m_hwndSticky) InvalidateRect(m_hwndSticky, nullptr, FALSE);
 }
 
 void DirectoryTree::UpdateLayout(int x, int y, int width, int height) {
+  m_layoutX = x;
+  m_layoutY = y;
+  m_layoutW = width;
+  m_layoutH = height;
   if (m_hwnd) {
     MoveWindow(m_hwnd, x, y, width, height, TRUE);
+    SyncStickyWindowGeometry();
   }
 }
 
@@ -855,6 +880,11 @@ LRESULT CALLBACK DirectoryTree::ParentSubclassProc(HWND hwnd, UINT msg,
         }
         break;
       }
+      case TVN_ITEMEXPANDEDW: {
+        pThis->UpdateStickyItems();
+        InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
+        break;
+      }
       case TVN_BEGINDRAGW: {
         NMTREEVIEWW *pnmtv = (NMTREEVIEWW *)lParam;
         pThis->StartDragDrop(pnmtv->itemNew.hItem);
@@ -862,6 +892,7 @@ LRESULT CALLBACK DirectoryTree::ParentSubclassProc(HWND hwnd, UINT msg,
       }
       case TVN_SELCHANGEDW: {
         InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
+        pThis->UpdateStickyItems();
         if (pThis->m_syncing || (GetKeyState(VK_RBUTTON) < 0))
           break;
         NMTREEVIEWW *pnmtv = (NMTREEVIEWW *)lParam;
@@ -916,13 +947,28 @@ LRESULT CALLBACK DirectoryTree::TreeSubclassProc(HWND hwnd, UINT msg,
   DirectoryTree *pThis = (DirectoryTree *)dwRefData;
 
   switch (msg) {
+  case WM_SHOWWINDOW: {
+    if (pThis && pThis->m_hwndSticky) {
+      if (!wParam) ShowWindow(pThis->m_hwndSticky, SW_HIDE);
+      else pThis->SyncStickyWindowGeometry();
+    }
+    break;
+  }
+  case WM_VSCROLL:
+  case WM_MOUSEWHEEL: {
+    LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+    pThis->UpdateStickyItems();
+    return res;
+  }
   case WM_KEYDOWN: {
     if (wParam == VK_F5) {
       HWND hTop = GetAncestor(hwnd, GA_ROOT);
       SendMessageW(hTop, WM_COMMAND, ID_VIEW_REFRESH, 0);
       return 0;
     }
-    break;
+    LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+    pThis->UpdateStickyItems();
+    return res;
   }
   case WM_MBUTTONUP: {
     POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1151,4 +1197,269 @@ void DirectoryTree::StartDragDrop(HTREEITEM hItem) {
       }
     }
   }
+}
+
+int DirectoryTree::GetStickyHeight() const {
+  if (!m_hwnd || m_stickyItems.empty()) return 0;
+  int itemH = TreeView_GetItemHeight(m_hwnd);
+  if (itemH <= 0) return 0;
+  return (int)m_stickyItems.size() * itemH;
+}
+
+void DirectoryTree::SyncStickyWindowGeometry() {
+  if (!m_hwndSticky || !m_hwnd) return;
+  int stickyH = GetStickyHeight();
+  if (stickyH <= 0 || !IsWindowVisible(m_hwnd)) {
+    ShowWindow(m_hwndSticky, SW_HIDE);
+    return;
+  }
+  RECT rcTreeClient = { 0 };
+  GetClientRect(m_hwnd, &rcTreeClient);
+  int clientW = rcTreeClient.right - rcTreeClient.left;
+  if (clientW <= 0) {
+    ShowWindow(m_hwndSticky, SW_HIDE);
+    return;
+  }
+  POINT pt = { 0, 0 };
+  MapWindowPoints(m_hwnd, m_hwndParent, &pt, 1);
+  SetWindowPos(m_hwndSticky, HWND_TOP, pt.x, pt.y, clientW, stickyH,
+               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  InvalidateRect(m_hwndSticky, nullptr, FALSE);
+}
+
+LRESULT CALLBACK DirectoryTree::StickyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  DirectoryTree* pThis = (DirectoryTree*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+  switch (msg) {
+  case WM_NCCREATE: {
+    CREATESTRUCTW* pcs = (CREATESTRUCTW*)lParam;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)pcs->lpCreateParams);
+    return TRUE;
+  }
+  case WM_ERASEBKGND:
+    return 1;
+  case WM_PAINT: {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    if (pThis) {
+      pThis->PaintStickyHeader(hdc);
+    }
+    EndPaint(hwnd, &ps);
+    return 0;
+  }
+  case WM_MOUSEMOVE: {
+    if (pThis && !pThis->m_stickyItems.empty()) {
+      if (!pThis->m_stickyTrackingMouse) {
+        TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        pThis->m_stickyTrackingMouse = true;
+      }
+      int itemH = TreeView_GetItemHeight(pThis->m_hwnd);
+      int y = GET_Y_LPARAM(lParam);
+      int idx = (itemH > 0) ? (y / itemH) : -1;
+      if (idx < 0 || idx >= (int)pThis->m_stickyItems.size()) idx = -1;
+      if (pThis->m_stickyHoverIdx != idx) {
+        pThis->m_stickyHoverIdx = idx;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+    }
+    return 0;
+  }
+  case WM_MOUSELEAVE: {
+    if (pThis) {
+      pThis->m_stickyTrackingMouse = false;
+      if (pThis->m_stickyHoverIdx != -1) {
+        pThis->m_stickyHoverIdx = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+    }
+    return 0;
+  }
+  case WM_LBUTTONDOWN: {
+    if (pThis && !pThis->m_stickyItems.empty()) {
+      int itemH = TreeView_GetItemHeight(pThis->m_hwnd);
+      int idx = (itemH > 0) ? (GET_Y_LPARAM(lParam) / itemH) : -1;
+      if (idx >= 0 && idx < (int)pThis->m_stickyItems.size()) {
+        pThis->OnStickyClick(idx);
+      }
+    }
+    return 0;
+  }
+  case WM_MOUSEWHEEL: {
+    if (pThis && pThis->m_hwnd) {
+      return SendMessageW(pThis->m_hwnd, WM_MOUSEWHEEL, wParam, lParam);
+    }
+    break;
+  }
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void DirectoryTree::UpdateStickyItems() {
+  if (!m_hwnd) {
+    m_stickyItems.clear();
+    return;
+  }
+  int itemH = TreeView_GetItemHeight(m_hwnd);
+  RECT rcClient = { 0 };
+  GetClientRect(m_hwnd, &rcClient);
+  if (itemH <= 0 || rcClient.bottom <= itemH * 2) {
+    m_stickyItems.clear();
+    return;
+  }
+
+  int maxRows = (std::min)(4, (std::max)(0, (int)(rcClient.bottom / itemH) - 2));
+  if (maxRows <= 0) {
+    m_stickyItems.clear();
+    return;
+  }
+
+  std::vector<HTREEITEM> nextSticky;
+  int stickyCount = 0;
+  for (int iter = 0; iter < 5; ++iter) {
+    HTREEITEM hProbe = TreeView_GetFirstVisible(m_hwnd);
+    for (int k = 0; k < stickyCount && hProbe; ++k) {
+      hProbe = TreeView_GetNextVisible(m_hwnd, hProbe);
+    }
+    if (!hProbe) break;
+
+    std::vector<HTREEITEM> chain;
+    HTREEITEM hAnc = TreeView_GetParent(m_hwnd, hProbe);
+    while (hAnc) {
+      if (hAnc != m_hQuickAccess && hAnc != m_hThisPC) {
+        chain.push_back(hAnc);
+      }
+      hAnc = TreeView_GetParent(m_hwnd, hAnc);
+    }
+    std::reverse(chain.begin(), chain.end());
+
+    if ((int)chain.size() > maxRows) {
+      std::vector<HTREEITEM> capped;
+      capped.push_back(chain[0]);
+      for (int j = maxRows - 1; j >= 1; --j) {
+        capped.push_back(chain[chain.size() - j]);
+      }
+      chain = std::move(capped);
+    }
+
+    if ((int)chain.size() == stickyCount) {
+      nextSticky = std::move(chain);
+      break;
+    }
+    stickyCount = (int)chain.size();
+    nextSticky = std::move(chain);
+  }
+
+  bool changed = (m_stickyItems != nextSticky);
+  m_stickyItems = std::move(nextSticky);
+  if (m_stickyHoverIdx >= (int)m_stickyItems.size()) {
+    m_stickyHoverIdx = -1;
+  }
+  if (changed) {
+    SyncStickyWindowGeometry();
+  }
+}
+
+void DirectoryTree::PaintStickyHeader(HDC hdc) {
+  if (!m_hwnd || m_stickyItems.empty()) return;
+  int itemH = TreeView_GetItemHeight(m_hwnd);
+  RECT rcClient = { 0 };
+  GetClientRect(m_hwnd, &rcClient);
+  int w = rcClient.right - rcClient.left;
+  int stickyH = (int)m_stickyItems.size() * itemH;
+  if (w <= 0 || stickyH <= 0) return;
+
+  HDC memDC = CreateCompatibleDC(hdc);
+  HBITMAP memBM = CreateCompatibleBitmap(hdc, w, stickyH);
+  if (!memDC || !memBM) {
+    if (memBM) DeleteObject(memBM);
+    if (memDC) DeleteDC(memDC);
+    return;
+  }
+  HGDIOBJ oldBM = SelectObject(memDC, memBM);
+
+  bool isDark = Theme::Get().IsDarkMode();
+  COLORREF bgClr = isDark ? RGB(34, 34, 38) : RGB(247, 248, 250);
+  COLORREF hoverClr = isDark ? RGB(54, 54, 60) : RGB(229, 241, 251);
+  HBRUSH hbrBg = CreateSolidBrush(bgClr);
+  RECT rcAll = { 0, 0, w, stickyH };
+  FillRect(memDC, &rcAll, hbrBg);
+  DeleteObject(hbrBg);
+
+  HIMAGELIST himl = TreeView_GetImageList(m_hwnd, TVSIL_NORMAL);
+  int iconW = 16, iconH = 16;
+  if (himl) ImageList_GetIconSize(himl, &iconW, &iconH);
+
+  HFONT hFont = m_hFontDensity ? m_hFontDensity : Theme::Get().GetUIFont(m_hwnd);
+  HFONT hIconFont = Theme::Get().GetIconFont(Theme::Get().Scale(10, m_hwnd), m_hwnd);
+  SetBkMode(memDC, TRANSPARENT);
+
+  for (int i = 0; i < (int)m_stickyItems.size(); ++i) {
+    RECT rcRow = { 0, i * itemH, w, (i + 1) * itemH };
+    if (i == m_stickyHoverIdx) {
+      HBRUSH hbrHov = CreateSolidBrush(hoverClr);
+      FillRect(memDC, &rcRow, hbrHov);
+      DeleteObject(hbrHov);
+    }
+
+    wchar_t textBuf[MAX_PATH] = { 0 };
+    TVITEMW tvi = { 0 };
+    tvi.hItem = m_stickyItems[i];
+    tvi.mask = TVIF_TEXT | TVIF_IMAGE;
+    tvi.pszText = textBuf;
+    tvi.cchTextMax = MAX_PATH;
+    if (!TreeView_GetItem(m_hwnd, &tvi)) continue;
+
+    int x = Theme::Get().Scale(6 + i * 10, m_hwnd);
+
+    // Draw expand/collapse chevron (down arrow)
+    HGDIOBJ oldF = SelectObject(memDC, hIconFont);
+    SetTextColor(memDC, Theme::Get().ClrTextSecondary());
+    int chevW = Theme::Get().Scale(14, m_hwnd);
+    RECT rcChev = { x, rcRow.top, x + chevW, rcRow.bottom };
+    wchar_t chev[2] = { (wchar_t)0xE70D, 0 };
+    DrawTextW(memDC, chev, 1, &rcChev, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    x += chevW + Theme::Get().Scale(2, m_hwnd);
+
+    // Draw folder/drive icon
+    if (himl && tvi.iImage >= 0) {
+      int iy = rcRow.top + (itemH - iconH) / 2;
+      ImageList_Draw(himl, tvi.iImage, memDC, x, iy, ILD_TRANSPARENT);
+      x += iconW + Theme::Get().Scale(5, m_hwnd);
+    }
+
+    // Draw folder name
+    SelectObject(memDC, hFont);
+    SetTextColor(memDC, Theme::Get().ClrTextPrimary());
+    RECT rcText = { x, rcRow.top, w - Theme::Get().Scale(6, m_hwnd), rcRow.bottom };
+    DrawTextW(memDC, textBuf, -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(memDC, oldF);
+  }
+  DeleteObject(hIconFont);
+
+  // Subtle bottom divider line
+  HPEN hPen = CreatePen(PS_SOLID, 1, Theme::Get().ClrBorder());
+  HGDIOBJ oldPen = SelectObject(memDC, hPen);
+  MoveToEx(memDC, 0, stickyH - 1, nullptr);
+  LineTo(memDC, w, stickyH - 1);
+  SelectObject(memDC, oldPen);
+  DeleteObject(hPen);
+
+  BitBlt(hdc, 0, 0, w, stickyH, memDC, 0, 0, SRCCOPY);
+  SelectObject(memDC, oldBM);
+  DeleteObject(memBM);
+  DeleteDC(memDC);
+}
+
+void DirectoryTree::OnStickyClick(int index) {
+  if (!m_hwnd || index < 0 || index >= (int)m_stickyItems.size()) return;
+  HTREEITEM hTarget = m_stickyItems[index];
+  m_stickyHoverIdx = -1;
+  SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
+  TreeView_Expand(m_hwnd, hTarget, TVE_COLLAPSE);
+  TreeView_SelectSetFirstVisible(m_hwnd, hTarget);
+  SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+  UpdateStickyItems();
+  SyncStickyWindowGeometry();
+  InvalidateRect(m_hwnd, nullptr, TRUE);
+  if (m_hwndSticky) InvalidateRect(m_hwndSticky, nullptr, FALSE);
 }

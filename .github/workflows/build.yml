@@ -1,16 +1,14 @@
-name: Build and Release NeoMDIE
+name: Build NeoMDIE CI
 
 on:
   push:
     branches: [ main ]
-    tags:
-      - 'v*'
   pull_request:
     branches: [ main ]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -33,20 +31,13 @@ jobs:
         run: |
           build.bat release
 
-      - name: Prepare Release Package
-        id: pkg
+      - name: Prepare CI Package
         shell: powershell
         run: |
-          $ver = if ($env:GITHUB_REF -like "refs/tags/*") {
-              $env:GITHUB_REF -replace "refs/tags/", ""
-          } else {
-              "v1.1.2"
-          }
-          $pkgName = "NeoMDIE-$ver-windows-x64"
+          $pkgName = "NeoMDIE-ci-windows-x64"
           $pkgDir = "release_pkg\$pkgName"
           New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-          
-          # Copy executable and supporting files
+
           Copy-Item -Path "bin\NeoMDIE.exe" -Destination "$pkgDir\"
           if (Test-Path "scripts") {
               Copy-Item -Path "scripts" -Destination "$pkgDir\scripts" -Recurse
@@ -64,8 +55,8 @@ jobs:
           if (Test-Path "README.md") {
               Copy-Item -Path "README.md" -Destination "$pkgDir\"
           }
-          if (Test-Path "RELEASE_NOTES.md") {
-              Copy-Item -Path "RELEASE_NOTES.md" -Destination "$pkgDir\"
+          if (Test-Path "CHANGELOG.md") {
+              Copy-Item -Path "CHANGELOG.md" -Destination "$pkgDir\"
           }
           if (Test-Path "LICENSE") {
               Copy-Item -Path "LICENSE" -Destination "$pkgDir\"
@@ -73,10 +64,6 @@ jobs:
 
           Compress-Archive -Path "$pkgDir\*" -DestinationPath "release_pkg\$pkgName.zip" -Force
           Get-FileHash -Algorithm SHA256 "release_pkg\$pkgName.zip" | Out-File -FilePath "release_pkg\$pkgName.zip.sha256" -Encoding utf8
-
-          "package_path=release_pkg/$pkgName.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "package_sha=release_pkg/$pkgName.zip.sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "release_tag=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -86,18 +73,3 @@ jobs:
             bin/NeoMDIE.exe
             release_pkg/*.zip
             release_pkg/*.sha256
-
-      - name: Create or Update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            release_pkg/*.zip
-            release_pkg/*.sha256
-            bin/NeoMDIE.exe
-          tag_name: ${{ steps.pkg.outputs.release_tag }}
-          name: NeoMDIE ${{ steps.pkg.outputs.release_tag }}
-          body_path: RELEASE_NOTES.md
-          draft: false
-          prerelease: false
-          generate_release_notes: false

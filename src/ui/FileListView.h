@@ -141,6 +141,9 @@ private:
   int HitTestItem(int x, int y);
   void InvalidateItemCell(int itemIndex);
   void KillRenameTimer();
+  void FitColumnsToWidth(int paneWidth);
+  bool m_columnsAutoScaled = false;
+  bool m_isAutoFittingColumns = false;
   int m_renameTargetItem = -1;
   int m_hoverItem = -1;
   int m_layoutX = 0;

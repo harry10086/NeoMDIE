@@ -918,14 +918,27 @@ void EnumerateDrives(std::vector<NeoShellItem>& outDrives) {
 
     wchar_t* pDrive = driveStrings;
     while (*pDrive) {
+        UINT driveType = GetDriveTypeW(pDrive);
+        if (driveType == DRIVE_NO_ROOT_DIR) {
+            pDrive += wcslen(pDrive) + 1;
+            continue;
+        }
+        if (driveType == DRIVE_REMOVABLE) {
+            if (!GetVolumeInformationW(pDrive, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0)) {
+                DWORD err = GetLastError();
+                if (err == ERROR_NOT_READY || err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_MEDIA_CHANGED) {
+                    pDrive += wcslen(pDrive) + 1;
+                    continue;
+                }
+            }
+        }
+
         NeoShellItem item;
         item.fullPath = pDrive;
         item.name = pDrive;
         item.isFolder = true;
         item.isDrive = true;
         item.attributes = FILE_ATTRIBUTE_DIRECTORY;
-
-        UINT driveType = GetDriveTypeW(pDrive);
         std::wstring typeStr = I18n::Get().T(StringId::DriveLocal);
         if (driveType == DRIVE_REMOVABLE) typeStr = I18n::Get().T(StringId::DriveRemovable);
         else if (driveType == DRIVE_CDROM) typeStr = I18n::Get().T(StringId::DriveCD);
@@ -3709,7 +3722,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.1.5";
+        const std::wstring currentVer = L"v1.1.6";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

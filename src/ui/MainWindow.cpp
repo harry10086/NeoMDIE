@@ -2098,10 +2098,6 @@ void MainWindow::HandleTabDragEnd(int dragIndex, int hostTabIndex, POINT ptScree
         break;
     }
 
-    if (shouldCloseDragged) {
-        m_tabBar.CloseTab(dragIndex);
-    }
-
     int curTab = m_tabBar.GetActiveIndex();
     if (curTab >= 0 && curTab < m_tabBar.GetTabCount()) {
         auto& tab = m_tabBar.GetTabItemRef(curTab);
@@ -2113,6 +2109,11 @@ void MainWindow::HandleTabDragEnd(int dragIndex, int hostTabIndex, POINT ptScree
             tab.panePaths[p] = m_multiPane.GetPane(p).GetCurrentPath();
         }
     }
+
+    if (shouldCloseDragged) {
+        m_tabBar.CloseTab(dragIndex);
+    }
+
     LayoutAll();
     BuildMenu();
 }
@@ -3386,7 +3387,7 @@ void MainWindow::DrawToolbarButton(DRAWITEMSTRUCT* pdis) {
 LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_DEVICECHANGE: {
-        // 0x8000: DBT_DEVICEARRIVAL, 0x8004: DBT_DEVICEREMOVECOMPLETE
+        // 0x8000: DBT_DEVICEARRIVAL, 0x8004: DBT_DEVICEREMOVECOMPLETE, 0x0007: DBT_DEVNODES_CHANGED
         if (wParam == 0x8000 || wParam == 0x8004) {
             ShellUtils::ClearDriveIconCache();
             m_tree.Refresh();
@@ -3395,8 +3396,31 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 std::wstring p = pane.GetCurrentPath();
                 if (p == L"This PC" || p == L"此电脑" || p == L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
                     pane.Refresh();
+                } else if (p.length() >= 2 && p[1] == L':' && !ShellUtils::IsValidDirectory(p)) {
+                    pane.NavigateTo(L"This PC", false);
                 }
             }
+            SetTimer(hwnd, 901, 450, nullptr);
+        } else if (wParam == 0x0007) {
+            SetTimer(hwnd, 901, 450, nullptr);
+        }
+        break;
+    }
+    case WM_TIMER: {
+        if (wParam == 901) {
+            KillTimer(hwnd, 901);
+            ShellUtils::ClearDriveIconCache();
+            m_tree.Refresh();
+            for (int i = 0; i < m_multiPane.GetPaneCount(); ++i) {
+                FileListView& pane = m_multiPane.GetPane(i);
+                std::wstring p = pane.GetCurrentPath();
+                if (p == L"This PC" || p == L"此电脑" || p == L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
+                    pane.Refresh();
+                } else if (p.length() >= 2 && p[1] == L':' && !ShellUtils::IsValidDirectory(p)) {
+                    pane.NavigateTo(L"This PC", false);
+                }
+            }
+            return 0;
         }
         break;
     }

@@ -449,12 +449,89 @@ void FileListView::RebuildColumns() {
     UpdateHeaderCheckBox();
     if (m_layoutW > 0 && m_layoutH > 0) {
         UpdateLayout(m_layoutX, m_layoutY, m_layoutW, m_layoutH);
+        FitColumnsToWidth(m_layoutW);
     }
     InvalidateRect(m_hwnd, nullptr, TRUE);
 }
 
+void FileListView::FitColumnsToWidth(int paneWidth) {
+    if (!m_hwnd || m_viewMode != 0 || m_activeColumns.empty() || paneWidth <= 0) return;
+
+    int scrollReserve = GetSystemMetrics(SM_CXVSCROLL) + Theme::Get().Scale(6, m_hwnd);
+    int availW = paneWidth - scrollReserve;
+    if (availW <= 0) return;
+
+    size_t n = m_activeColumns.size();
+    std::vector<int> baseW(n, 0);
+    std::vector<int> minW(n, 0);
+    long long totalBase = 0;
+    long long totalMin = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        ColumnId cid = m_activeColumns[i];
+        int defW = GetDefaultColumnWidth(cid);
+        int savedW = !m_currentPath.empty()
+            ? Config::Get().GetFolderColumnWidth(m_currentPath, (int)cid, defW)
+            : Config::Get().GetColumnWidth((int)cid, defW);
+        baseW[i] = (std::max)(Theme::Get().Scale(40, m_hwnd), Theme::Get().Scale(savedW, m_hwnd));
+
+        int m = 60;
+        if (cid == ColumnId::Name) m = 115;
+        else if (cid == ColumnId::DateModified || cid == ColumnId::DateCreated) m = 92;
+        else if (cid == ColumnId::Size) m = 68;
+        else if (cid == ColumnId::Type) m = 68;
+        minW[i] = (std::min)(baseW[i], Theme::Get().Scale(m, m_hwnd));
+
+        totalBase += baseW[i];
+        totalMin += minW[i];
+    }
+
+    std::vector<int> targetW(n, 0);
+    if (totalBase <= availW) {
+        if (!m_columnsAutoScaled) return;
+        targetW = baseW;
+        m_columnsAutoScaled = false;
+    } else {
+        m_columnsAutoScaled = true;
+        if (totalMin <= availW) {
+            long long extraAvail = availW - totalMin;
+            long long extraBase = totalBase - totalMin;
+            int assigned = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (i + 1 == n) {
+                    targetW[i] = (std::max)(minW[i], availW - assigned);
+                } else {
+                    int add = (extraBase > 0) ? (int)((long long)(baseW[i] - minW[i]) * extraAvail / extraBase) : 0;
+                    targetW[i] = minW[i] + add;
+                    assigned += targetW[i];
+                }
+            }
+        } else {
+            int floorW = Theme::Get().Scale(36, m_hwnd);
+            int assigned = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (i + 1 == n) {
+                    targetW[i] = (std::max)(floorW, availW - assigned);
+                } else {
+                    int w = (totalMin > 0) ? (int)((long long)minW[i] * availW / totalMin) : (availW / (int)n);
+                    targetW[i] = (std::max)(floorW, w);
+                    assigned += targetW[i];
+                }
+            }
+        }
+    }
+
+    m_isAutoFittingColumns = true;
+    for (size_t i = 0; i < n; ++i) {
+        if (ListView_GetColumnWidth(m_hwnd, (int)i) != targetW[i]) {
+            ListView_SetColumnWidth(m_hwnd, (int)i, targetW[i]);
+        }
+    }
+    m_isAutoFittingColumns = false;
+}
+
 void FileListView::SaveColumnWidths() {
-    if (!m_hwnd || m_viewMode != 0) return;
+    if (!m_hwnd || m_viewMode != 0 || m_isAutoFittingColumns || m_columnsAutoScaled) return;
     for (size_t i = 0; i < m_activeColumns.size(); ++i) {
         int w = ListView_GetColumnWidth(m_hwnd, (int)i);
         if (w > 20) {
@@ -1045,6 +1122,7 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
 }
 
 void FileListView::Refresh() {
+    PaneViewState savedState = GetViewState();
     m_searchCancelled = true;
     if (m_searchThread.joinable()) {
         m_searchThread.detach();
@@ -1066,6 +1144,10 @@ void FileListView::Refresh() {
         if (isVirtual) {
             ShellUtils::InvalidateVirtualShellCache(m_currentPath);
         }
+        if (!m_hasPendingRestore) {
+            m_pendingRestoreState = savedState;
+            m_hasPendingRestore = true;
+        }
         m_isNavLoading = true;
         m_showNavLoadingCard = false;
         SetTimer(m_hwnd, 706, 250, nullptr);
@@ -1075,7 +1157,6 @@ void FileListView::Refresh() {
                 ? i18n.Pick(L"正在刷新便携设备...", L"正在重新整理可攜式裝置...", L"Refreshing portable device...", L"ポータブル デバイスを更新中...")
                 : i18n.Pick(L"正在刷新网络共享目录...", L"正在重新整理網路共用目錄...", L"Refreshing network share...", L"ネットワーク共有を更新中..."));
         }
-        InvalidateRect(m_hwnd, nullptr, TRUE);
         int gen = ++m_navGeneration;
         std::thread([hwnd = m_hwnd, path = m_currentPath, showHidden = m_showHidden, hideDot = m_hideDotFiles, gen]() {
             HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1106,11 +1187,18 @@ void FileListView::Refresh() {
     m_allItems = std::move(items);
     SortItems();
 
+    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
     // Reset item count to 0 first to force SysListView32 to flush all cached row visuals
     ListView_SetItemCountEx(m_hwnd, 0, 0);
     ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-
     ApplyFilter();
+    ValidateRect(m_hwnd, nullptr);
+    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+
+    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
+    RestoreViewState(savedState);
+    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
 
     m_watcher.Watch(m_currentPath, m_hwnd, WM_NOTIFY_DIR_CHANGED);
 
@@ -2028,6 +2116,7 @@ void FileListView::UpdateLayout(int x, int y, int width, int height) {
             }
         }
         MoveWindow(m_hwnd, x, targetY, width, targetH, TRUE);
+        FitColumnsToWidth(width);
     }
 }
 
@@ -2747,9 +2836,13 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
     case WM_NOTIFY: {
         NMHDR* pnm = (NMHDR*)lParam;
         LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-        if (pnm && (pnm->code == HDN_ENDTRACKW || pnm->code == HDN_ENDTRACKA ||
-                    pnm->code == HDN_ITEMCHANGEDW || pnm->code == HDN_ITEMCHANGEDA)) {
+        if (pnm && (pnm->code == HDN_ENDTRACKW || pnm->code == HDN_ENDTRACKA)) {
             if (pThis) {
+                pThis->m_columnsAutoScaled = false;
+                pThis->SaveColumnWidths();
+            }
+        } else if (pnm && (pnm->code == HDN_ITEMCHANGEDW || pnm->code == HDN_ITEMCHANGEDA)) {
+            if (pThis && !pThis->m_isAutoFittingColumns && !pThis->m_columnsAutoScaled) {
                 pThis->SaveColumnWidths();
             }
         }
@@ -3896,7 +3989,80 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                                 ? iconDim : Theme::Get().Scale(48, pThis->m_hwnd);
                                     int drawX = rcIcon.left + (iconDim - drawDim) / 2;
                                     int drawY = rcIcon.top + (iconDim - drawDim) / 2;
-                                    ImageList_DrawEx(himl, iconIdx, hdc, drawX, drawY, drawDim, drawDim, CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+                                    int imgW = 0, imgH = 0;
+                                    if (himl && ImageList_GetIconSize(himl, &imgW, &imgH)) {
+                                        if (imgW == 256 && imgH == 256 && iconIdx >= 0) {
+                                            static std::unordered_map<int, bool> s_jumboSmallCache;
+                                            auto itCache = s_jumboSmallCache.find(iconIdx);
+                                            bool isSmallCorner = false;
+                                            if (itCache != s_jumboSmallCache.end()) {
+                                                isSmallCorner = itCache->second;
+                                            } else {
+                                                HICON hTest = ImageList_GetIcon(himl, iconIdx, ILD_TRANSPARENT);
+                                                if (hTest) {
+                                                    ICONINFO ii = { 0 };
+                                                    if (GetIconInfo(hTest, &ii) && ii.hbmColor) {
+                                                        BITMAPINFO bmi = { 0 };
+                                                        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                                                        bmi.bmiHeader.biWidth = 256;
+                                                        bmi.bmiHeader.biHeight = -256;
+                                                        bmi.bmiHeader.biPlanes = 1;
+                                                        bmi.bmiHeader.biBitCount = 32;
+                                                        bmi.bmiHeader.biCompression = BI_RGB;
+                                                        std::vector<DWORD> px(256 * 256, 0);
+                                                        HDC hTmpDC = GetDC(nullptr);
+                                                        if (GetDIBits(hTmpDC, ii.hbmColor, 0, 256, px.data(), &bmi, DIB_RGB_COLORS)) {
+                                                            bool hasOuter = false;
+                                                            for (int y = 0; y < 256 && !hasOuter; y += 4) {
+                                                                for (int x = 0; x < 256; x += 4) {
+                                                                    if (x >= 72 || y >= 72) {
+                                                                        if (px[y * 256 + x] != 0) {
+                                                                            hasOuter = true;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            isSmallCorner = !hasOuter;
+                                                        }
+                                                        ReleaseDC(nullptr, hTmpDC);
+                                                    }
+                                                    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                                                    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                                                    DestroyIcon(hTest);
+                                                }
+                                                s_jumboSmallCache[iconIdx] = isSmallCorner;
+                                            }
+
+                                            if (isSmallCorner) {
+                                                HIMAGELIST himlXL = ShellUtils::GetSystemImageList(SHIL_EXTRALARGE);
+                                                if (himlXL) {
+                                                    int targetDim = (drawDim > Theme::Get().Scale(112, pThis->m_hwnd))
+                                                                    ? Theme::Get().Scale(96, pThis->m_hwnd) : drawDim;
+                                                    int tx = drawX + (drawDim - targetDim) / 2;
+                                                    int ty = drawY + (drawDim - targetDim) / 2;
+                                                    HICON hIconXL = ImageList_GetIcon(himlXL, iconIdx, ILD_TRANSPARENT);
+                                                    if (hIconXL) {
+                                                        DrawIconEx(hdc, tx, ty, hIconXL, targetDim, targetDim, 0, nullptr, DI_NORMAL);
+                                                        DestroyIcon(hIconXL);
+                                                    }
+                                                    himl = nullptr; // Already drawn
+                                                }
+                                            }
+                                        }
+
+                                        if (himl) {
+                                            if (imgW != drawDim || imgH != drawDim) {
+                                                HICON hIcon = ImageList_GetIcon(himl, iconIdx, ILD_TRANSPARENT);
+                                                if (hIcon) {
+                                                    DrawIconEx(hdc, drawX, drawY, hIcon, drawDim, drawDim, 0, nullptr, DI_NORMAL);
+                                                    DestroyIcon(hIcon);
+                                                }
+                                            } else {
+                                                ImageList_DrawEx(himl, iconIdx, hdc, drawX, drawY, drawDim, drawDim, CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+                                            }
+                                        }
+                                    }
                                 }
 
                                 // Ghosting if cut or hidden

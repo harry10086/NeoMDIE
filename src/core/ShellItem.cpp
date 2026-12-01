@@ -31,8 +31,28 @@ bool CompareShellItems(const NeoShellItem& a, const NeoShellItem& b, SortColumn 
     int result = 0;
     switch (col) {
     case SortColumn::Name:
-        result = CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE,
-                                 a.name.c_str(), -1, b.name.c_str(), -1, nullptr, nullptr, 0) - CSTR_EQUAL;
+        if (a.isDrive && b.isDrive) {
+            auto driveRank = [](const NeoShellItem& item) -> int {
+                if (item.fullPath.length() >= 2 && item.fullPath[1] == L':') {
+                    wchar_t root[4] = { (wchar_t)towupper(item.fullPath[0]), L':', L'\\', L'\0' };
+                    return (GetDriveTypeW(root) == DRIVE_REMOTE) ? 1 : 0;
+                }
+                return 2; // Portable / MTP devices after drive letters
+            };
+            int ra = driveRank(a);
+            int rb = driveRank(b);
+            if (ra != rb) {
+                result = (ra < rb) ? -1 : 1;
+            } else if (ra < 2) {
+                wchar_t la = (wchar_t)towupper(a.fullPath[0]);
+                wchar_t lb = (wchar_t)towupper(b.fullPath[0]);
+                result = (la < lb) ? -1 : ((la > lb) ? 1 : 0);
+            } else {
+                result = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
+            }
+        } else {
+            result = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
+        }
         break;
     case SortColumn::DateModified: {
         ULARGE_INTEGER ta, tb;

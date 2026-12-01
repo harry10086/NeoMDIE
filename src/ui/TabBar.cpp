@@ -176,12 +176,25 @@ void TabBar::CloseTab(int index) {
 
   if (m_tabs.empty()) {
     m_activeIndex = -1;
+    m_prevActiveIndex = -1;
     AddTab(L"This PC", true);
     return;
   }
 
+  if (index < m_activeIndex) {
+    m_activeIndex--;
+  }
   if (m_activeIndex >= (int)m_tabs.size()) {
     m_activeIndex = (int)m_tabs.size() - 1;
+  }
+
+  if (index == m_prevActiveIndex) {
+    m_prevActiveIndex = -1;
+  } else if (index < m_prevActiveIndex) {
+    m_prevActiveIndex--;
+  }
+  if (m_prevActiveIndex >= (int)m_tabs.size()) {
+    m_prevActiveIndex = -1;
   }
 
   RecalcLayout();
