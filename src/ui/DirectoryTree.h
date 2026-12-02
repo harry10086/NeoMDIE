@@ -68,4 +68,5 @@ private:
     void StartDragDrop(HTREEITEM hItem);
     std::vector<TreeNodeData*> m_nodeDataList;
     HFONT m_hFontDensity = nullptr;
+    int m_thisPcGen = 0;
 };

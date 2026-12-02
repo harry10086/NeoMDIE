@@ -5,6 +5,7 @@
 #include "..\core\ShellUtils.h"
 #include "Theme.h"
 #include "resource.h"
+#include <thread>
 
 
 DirectoryTree::DirectoryTree() {}
@@ -245,10 +246,30 @@ void DirectoryTree::SelectPath(const std::wstring &path) {
     return;
   }
 
+  // Virtual/MTP shell paths: do not block UI thread with COM/WPD queries
+  if (ShellUtils::IsVirtualShellPath(normPath)) {
+    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+    m_syncing = false;
+    return;
+  }
+
   if (normPath.length() >= 2 && normPath[1] == L':') {
     wchar_t drivePrefix[4] = {(wchar_t)towupper(normPath[0]), L':', L'\\',
                               L'\0'};
     UINT dt = GetDriveTypeW(drivePrefix);
+    if (dt == DRIVE_NO_ROOT_DIR) {
+      SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+      m_syncing = false;
+      return;
+    }
+    if (dt == DRIVE_REMOVABLE || dt == DRIVE_CDROM) {
+      DWORD dummyFlags = 0;
+      if (!GetVolumeInformationW(drivePrefix, nullptr, 0, nullptr, nullptr, &dummyFlags, nullptr, 0)) {
+        SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+        m_syncing = false;
+        return;
+      }
+    }
     if (dt == DRIVE_REMOTE) {
       // Remote mapped network drive: do not freeze UI thread with deep recursive tree expansion
       HTREEITEM hDrive = FindOrLoadChildPath(m_hThisPC, drivePrefix);
@@ -482,7 +503,7 @@ void DirectoryTree::RefreshQuickAccess() {
 
 void DirectoryTree::PopulateThisPC(HTREEITEM hParent) {
   std::vector<NeoShellItem> drives;
-  ShellUtils::EnumerateDrives(drives);
+  ShellUtils::EnumerateDrives(drives, false);
 
   for (const auto &d : drives) {
     TVINSERTSTRUCTW tvis = {0};
@@ -507,6 +528,22 @@ void DirectoryTree::PopulateThisPC(HTREEITEM hParent) {
     dummy.item.pszText = (LPWSTR)L"";
     TreeView_InsertItem(m_hwnd, &dummy);
   }
+
+  int gen = ++m_thisPcGen;
+  HWND hwnd = m_hwnd;
+  std::thread([hwnd, gen]() {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    auto* pDevs = new std::vector<NeoShellItem>();
+    ShellUtils::EnumerateVirtualDevices(*pDevs);
+    if (SUCCEEDED(hrCom)) {
+      CoUninitialize();
+    }
+    if (IsWindow(hwnd)) {
+      PostMessageW(hwnd, WM_APP + 21, (WPARAM)gen, (LPARAM)pDevs);
+    } else {
+      delete pDevs;
+    }
+  }).detach();
 }
 
 void DirectoryTree::PopulateLinux(HTREEITEM hParent, const std::vector<NeoShellItem>& distros) {
@@ -947,6 +984,37 @@ LRESULT CALLBACK DirectoryTree::TreeSubclassProc(HWND hwnd, UINT msg,
   DirectoryTree *pThis = (DirectoryTree *)dwRefData;
 
   switch (msg) {
+  case WM_APP + 21: {
+    auto* pDevs = (std::vector<NeoShellItem>*)lParam;
+    if (pDevs) {
+      if (pThis && (int)wParam == pThis->m_thisPcGen && pThis->m_hThisPC) {
+        for (const auto& d : *pDevs) {
+          TVINSERTSTRUCTW tvis = {0};
+          tvis.hParent = pThis->m_hThisPC;
+          tvis.hInsertAfter = TVI_LAST;
+          tvis.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE |
+                           TVIF_CHILDREN | TVIF_PARAM;
+          tvis.item.pszText = (LPWSTR)d.name.c_str();
+          tvis.item.iImage = d.iconIndex;
+          tvis.item.iSelectedImage = d.iconIndex;
+          tvis.item.cChildren = 1;
+
+          TreeNodeData* pData = new TreeNodeData{d.fullPath, true, false};
+          pThis->m_nodeDataList.push_back(pData);
+          tvis.item.lParam = (LPARAM)pData;
+
+          HTREEITEM hDev = TreeView_InsertItem(hwnd, &tvis);
+          TVINSERTSTRUCTW dummy = {0};
+          dummy.hParent = hDev;
+          dummy.item.mask = TVIF_TEXT;
+          dummy.item.pszText = (LPWSTR)L"";
+          TreeView_InsertItem(hwnd, &dummy);
+        }
+      }
+      delete pDevs;
+    }
+    return 0;
+  }
   case WM_SHOWWINDOW: {
     if (pThis && pThis->m_hwndSticky) {
       if (!wParam) ShowWindow(pThis->m_hwndSticky, SW_HIDE);

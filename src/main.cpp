@@ -171,7 +171,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                     msg.wParam == VK_LEFT || msg.wParam == VK_RIGHT ||
                     msg.wParam == VK_UP || msg.wParam == VK_DOWN ||
                     msg.wParam == VK_HOME || msg.wParam == VK_END ||
-                    msg.wParam == VK_PRIOR || msg.wParam == VK_NEXT) {
+                    msg.wParam == VK_PRIOR || msg.wParam == VK_NEXT ||
+                    msg.wParam == VK_ESCAPE || msg.wParam == VK_PROCESSKEY ||
+                    (msg.wParam == VK_RETURN && GetKeyState(VK_MENU) >= 0)) {
                     skipAccel = true;
                 } else if (GetKeyState(VK_CONTROL) < 0) {
                     if (msg.wParam == 'A' || msg.wParam == 'C' || msg.wParam == 'V' ||

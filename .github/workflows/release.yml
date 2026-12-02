@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.6)'
+        description: 'Release tag (e.g. v1.1.7)'
         required: true
-        default: 'v1.1.6'
+        default: 'v1.1.7'
 
 permissions:
   contents: write
@@ -37,7 +37,7 @@ jobs:
 
       - name: Prepare Release Package & Extract Changelog
         id: pkg
-        shell: powershell
+        shell: pwsh
         run: |
           $ver = if ($env:GITHUB_REF -like "refs/tags/*") {
               $env:GITHUB_REF -replace "refs/tags/", ""
@@ -100,7 +100,8 @@ jobs:
               $body = "NeoMDIE $ver Release"
           }
           $changelogUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$ver/CHANGELOG.md"
-          $fullBody = "$body`n`n---`n📄 完整更新日志请查看：[CHANGELOG.md]($changelogUrl)"
+          $docIcon = [System.Char]::ConvertFromUtf32(0x1F4C4)
+          $fullBody = "## NeoMDIE $ver 更新日志`n`n$body`n`n---`n$docIcon 完整更新日志请查看：[CHANGELOG.md]($changelogUrl)"
           [System.IO.File]::WriteAllText("$PWD\release_notes_current.md", $fullBody, [System.Text.UTF8Encoding]::new($false))
 
           "package_path=release_pkg/$pkgName.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append

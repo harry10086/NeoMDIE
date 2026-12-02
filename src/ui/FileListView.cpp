@@ -5,7 +5,9 @@
 #include <propkey.h>
 #include <propsys.h>
 #include <gdiplus.h>
+#include <imm.h>
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "imm32.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "propsys.lib")
 #include "Theme.h"
@@ -14,6 +16,26 @@
 
 const UINT FileListView::WM_NOTIFY_DIR_CHANGED;
 const UINT FileListView::WM_NOTIFY_FOLDER_SIZE;
+
+static void DrawDriveCapacityBar(HDC hdc, const RECT& barRc, uint64_t freeBytes, uint64_t totalBytes) {
+    if (totalBytes == 0 || barRc.right <= barRc.left || barRc.bottom <= barRc.top) return;
+    HBRUSH hbrTrack = CreateSolidBrush(Theme::Get().IsDarkMode() ? RGB(60, 62, 68) : RGB(224, 226, 230));
+    FillRect(hdc, &barRc, hbrTrack);
+    DeleteObject(hbrTrack);
+
+    uint64_t used = (totalBytes >= freeBytes) ? (totalBytes - freeBytes) : 0;
+    int barW = barRc.right - barRc.left;
+    int fillW = (int)((used * (uint64_t)barW) / totalBytes);
+    if (fillW > 0) {
+        RECT fillRc = barRc;
+        fillRc.right = fillRc.left + fillW;
+        bool warning = (used * 100 / totalBytes) >= 90;
+        COLORREF barClr = warning ? RGB(232, 17, 35) : Theme::Get().ClrAccent();
+        HBRUSH hbrFill = CreateSolidBrush(barClr);
+        FillRect(hdc, &fillRc, hbrFill);
+        DeleteObject(hbrFill);
+    }
+}
 
 static void DrawThumbnail(HDC hdc, const RECT& rcIcon, HBITMAP hbmp, bool isSelected, bool isHot, HWND hwnd) {
     BITMAP bm;
@@ -989,14 +1011,52 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
     }
 
     bool isNetworkPath = (normalized.length() >= 2 && normalized[0] == L'\\' && normalized[1] == L'\\');
+    bool isRemovableDrive = false;
+    bool isDisconnectedDrive = false;
     if (!isNetworkPath && normalized.length() >= 2 && normalized[1] == L':') {
         wchar_t dRoot[4] = { normalized[0], L':', L'\\', L'\0' };
-        if (GetDriveTypeW(dRoot) == DRIVE_REMOTE) {
+        UINT dt = GetDriveTypeW(dRoot);
+        if (dt == DRIVE_REMOTE) {
             isNetworkPath = true;
+        } else if (dt == DRIVE_NO_ROOT_DIR) {
+            isDisconnectedDrive = true;
+        } else if (dt == DRIVE_REMOVABLE || dt == DRIVE_CDROM) {
+            isRemovableDrive = true;
+            DWORD dummyFlags = 0;
+            if (!GetVolumeInformationW(dRoot, nullptr, 0, nullptr, nullptr, &dummyFlags, nullptr, 0)) {
+                DWORD err = GetLastError();
+                if (err == ERROR_NOT_READY || err == ERROR_DEVICE_NOT_CONNECTED ||
+                    err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_DRIVE) {
+                    isDisconnectedDrive = true;
+                }
+            }
         }
     }
+    if (isDisconnectedDrive) {
+        ++m_navGeneration;
+        m_isNavLoading = false;
+        m_showNavLoadingCard = false;
+        KillTimer(m_hwnd, 706);
+        m_allItems.clear();
+        m_filteredIndices.clear();
+        ListView_SetItemCountEx(m_hwnd, 0, 0);
+        ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ApplyFilter();
+        if (onStatusText) {
+            onStatusText(I18n::Get().Pick(
+                L"设备已断开或不可用",
+                L"裝置已中斷連線或無法使用",
+                L"Device disconnected or unavailable",
+                L"デバイスが切断されたか利用できません"));
+        }
+        if (onPathChanged) {
+            onPathChanged(m_currentPath);
+        }
+        InvalidateRect(m_hwnd, nullptr, TRUE);
+        return true;
+    }
     bool isVirtual = ShellUtils::IsVirtualShellPath(normalized);
-    bool isSlowPath = isNetworkPath || isVirtual;
+    bool isSlowPath = isNetworkPath || isVirtual || isRemovableDrive;
 
     if (isSlowPath) {
         std::vector<NeoShellItem> cachedItems;
@@ -1018,7 +1078,10 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
             if (!m_pendingSelectPath.empty()) {
                 std::wstring target = m_pendingSelectPath;
                 m_pendingSelectPath.clear();
+                bool doRename = m_pendingRenameAfterSelect;
+                m_pendingRenameAfterSelect = false;
                 SelectItemByPath(target);
+                if (doRename) StartRename();
             }
             StartCustomIconLoader();
             StartThumbnailLoader();
@@ -1095,7 +1158,10 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
     if (!m_pendingSelectPath.empty()) {
         std::wstring target = m_pendingSelectPath;
         m_pendingSelectPath.clear();
+        bool doRename = m_pendingRenameAfterSelect;
+        m_pendingRenameAfterSelect = false;
         SelectItemByPath(target);
+        if (doRename) StartRename();
     }
     SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -1139,7 +1205,9 @@ void FileListView::Refresh() {
         }
     }
     bool isVirtual = ShellUtils::IsVirtualShellPath(m_currentPath);
-    bool isSlowPath = isNetworkPath || isVirtual;
+    bool isThisPC = (m_currentPath == L"This PC" || m_currentPath == L"此电脑" ||
+                     _wcsicmp(m_currentPath.c_str(), L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") == 0);
+    bool isSlowPath = isNetworkPath || isVirtual || isThisPC;
     if (isSlowPath) {
         if (isVirtual) {
             ShellUtils::InvalidateVirtualShellCache(m_currentPath);
@@ -1970,7 +2038,11 @@ void FileListView::RestoreViewState(const PaneViewState& state) {
 void FileListView::NotifyStatus() {
     if (m_isNavLoading) {
         if (onStatusText) {
-            onStatusText(I18n::Get().Pick(L"正在连接网络共享目录...", L"正在連線網路共用目錄...", L"Connecting to network share...", L"ネットワーク共有に接続中..."));
+            auto& i18n = I18n::Get();
+            bool isVirt = ShellUtils::IsVirtualShellPath(m_currentPath);
+            onStatusText(isVirt
+                ? i18n.Pick(L"正在读取便携设备...", L"正在讀取可攜式裝置...", L"Reading portable device...", L"ポータブル デバイスを読み取り中...")
+                : i18n.Pick(L"正在连接网络共享目录...", L"正在連線網路共用目錄...", L"Connecting to network share...", L"ネットワーク共有に接続中..."));
         }
         return;
     }
@@ -2059,6 +2131,11 @@ void FileListView::StartRename() {
         SetFocus(m_hwnd);
         ListView_EditLabel(m_hwnd, selected);
     }
+}
+
+void FileListView::QueueSelectAndRename(const std::wstring& path) {
+    m_pendingSelectPath = path;
+    m_pendingRenameAfterSelect = !path.empty();
 }
 
 void FileListView::ScrollToTop() {
@@ -2236,15 +2313,10 @@ void FileListView::OnItemRightClicked(POINT ptScreen) {
             break;
         }
         case CMD_BG_NEW_FOLDER: {
-            std::wstring newDir = Util::CombinePath(m_currentPath, I18n::Get().T(StringId::NewFolder));
-            int idx = 2;
-            while (PathFileExistsW(newDir.c_str())) {
-                newDir = Util::CombinePath(m_currentPath, std::wstring(I18n::Get().T(StringId::NewFolder)) + L" (" + std::to_wstring(idx++) + L")");
-            }
-            if (CreateDirectoryW(newDir.c_str(), nullptr)) {
+            std::wstring newDir;
+            if (ShellUtils::CreateNewFolder(m_hwnd, m_currentPath, I18n::Get().T(StringId::NewFolder), newDir)) {
+                QueueSelectAndRename(newDir);
                 Refresh();
-                SelectItemByPath(newDir);
-                StartRename();
             }
             break;
         }
@@ -2601,8 +2673,72 @@ void FileListView::StartThumbnailLoader() {
     });
 }
 
+static bool IsEditImeComposingOrJustCommitted(HWND hwnd, bool imeComposing, ULONGLONG lastImeEndTick) {
+    if (imeComposing) return true;
+    if (lastImeEndTick != 0 && (GetTickCount64() - lastImeEndTick) < 50) return true;
+    HIMC himc = ImmGetContext(hwnd);
+    if (himc) {
+        LONG compBytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+        ImmReleaseContext(hwnd, himc);
+        if (compBytes > 0) return true;
+    }
+    return false;
+}
+
+static void SyncEditModifyFlag(HWND hwnd, const std::wstring& initialText) {
+    wchar_t curBuf[MAX_PATH] = { 0 };
+    GetWindowTextW(hwnd, curBuf, MAX_PATH);
+    if (initialText != curBuf) {
+        SendMessageW(hwnd, EM_SETMODIFY, TRUE, 0);
+    }
+}
+
 LRESULT CALLBACK FileListView::EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     FileListView* pThis = (FileListView*)dwRefData;
+    if (pThis) {
+        switch (msg) {
+        case WM_IME_STARTCOMPOSITION:
+            pThis->m_imeComposing = true;
+            break;
+        case WM_IME_ENDCOMPOSITION: {
+            pThis->m_imeComposing = false;
+            pThis->m_lastImeEndTick = GetTickCount64();
+            LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+            SyncEditModifyFlag(hwnd, pThis->m_editInitialText);
+            return res;
+        }
+        case WM_IME_COMPOSITION:
+        case WM_SETTEXT:
+        case EM_REPLACESEL: {
+            LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+            SyncEditModifyFlag(hwnd, pThis->m_editInitialText);
+            return res;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN) {
+                if (IsEditImeComposingOrJustCommitted(hwnd, pThis->m_imeComposing, pThis->m_lastImeEndTick)) {
+                    return 0;
+                }
+                SyncEditModifyFlag(hwnd, pThis->m_editInitialText);
+            }
+            break;
+        case WM_CHAR:
+            if (wParam == L'\r') {
+                if (IsEditImeComposingOrJustCommitted(hwnd, pThis->m_imeComposing, pThis->m_lastImeEndTick)) {
+                    return 0;
+                }
+                SyncEditModifyFlag(hwnd, pThis->m_editInitialText);
+            } else {
+                LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+                SyncEditModifyFlag(hwnd, pThis->m_editInitialText);
+                return res;
+            }
+            break;
+        case WM_KILLFOCUS:
+            SyncEditModifyFlag(hwnd, pThis->m_editInitialText);
+            break;
+        }
+    }
     if (msg == WM_WINDOWPOSCHANGING && pThis) {
         if (pThis->m_viewMode == 1 || pThis->m_viewMode == 2 || pThis->m_viewMode == 3) {
             WINDOWPOS* pwp = (WINDOWPOS*)lParam;
@@ -2819,11 +2955,18 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                 HFONT hFont = Theme::Get().GetUIFont(hwnd);
                 HGDIOBJ oldFont = SelectObject(hdc, hFont);
                 SetTextColor(hdc, Theme::Get().ClrTextPrimary());
-                std::wstring prompt = I18n::Get().Pick(
-                    L"正在连接网络共享目录，请稍候...",
-                    L"正在連線網路共用目錄，請稍候...",
-                    L"Connecting to network share, please wait...",
-                    L"ネットワーク共有に接続しています...");
+                bool isVirt = ShellUtils::IsVirtualShellPath(pThis->m_currentPath);
+                std::wstring prompt = isVirt
+                    ? I18n::Get().Pick(
+                        L"正在读取便携设备，请稍候...",
+                        L"正在讀取可攜式裝置，請稍候...",
+                        L"Reading portable device, please wait...",
+                        L"ポータブル デバイスを読み取っています...")
+                    : I18n::Get().Pick(
+                        L"正在连接网络共享目录，请稍候...",
+                        L"正在連線網路共用目錄，請稍候...",
+                        L"Connecting to network share, please wait...",
+                        L"ネットワーク共有に接続しています...");
                 DrawTextW(hdc, prompt.c_str(), -1, &rcText, DT_CENTER | DT_TOP | DT_SINGLELINE);
                 SelectObject(hdc, oldFont);
 
@@ -3494,7 +3637,10 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     if (!pThis->m_pendingSelectPath.empty()) {
                         std::wstring target = pThis->m_pendingSelectPath;
                         pThis->m_pendingSelectPath.clear();
+                        bool doRename = pThis->m_pendingRenameAfterSelect;
+                        pThis->m_pendingRenameAfterSelect = false;
                         pThis->SelectItemByPath(target);
+                        if (doRename) pThis->StartRename();
                     }
                     pThis->NotifyStatus();
                     pThis->m_watcher.Watch(pThis->m_currentPath, pThis->m_hwnd, WM_NOTIFY_DIR_CHANGED);
@@ -3511,7 +3657,10 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     pThis->m_allItems.clear();
                     pThis->ApplyFilter();
                     if (pThis->onStatusText) {
-                        pThis->onStatusText(I18n::Get().Pick(L"无法访问网络共享路径", L"無法存取網路共用路徑", L"Cannot access network share", L"ネットワーク共有にアクセスできません"));
+                        bool isVirt = ShellUtils::IsVirtualShellPath(pThis->m_currentPath);
+                        pThis->onStatusText(isVirt
+                            ? I18n::Get().Pick(L"无法访问便携设备（可能已断开连接）", L"無法存取可攜式裝置（可能已中斷連線）", L"Cannot access portable device (may be disconnected)", L"ポータブル デバイスにアクセスできません（切断された可能性があります）")
+                            : I18n::Get().Pick(L"无法访问路径（设备或网络可能已断开）", L"無法存取路徑（裝置或網路可能已中斷）", L"Cannot access path (device or network may be disconnected)", L"パスにアクセスできません（デバイスまたはネットワークが切断された可能性があります）"));
                     }
                 }
             }
@@ -3698,6 +3847,11 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                 }
                 HWND hEdit = ListView_GetEditControl(pThis->m_hwnd);
                 if (hEdit) {
+                    pThis->m_imeComposing = false;
+                    pThis->m_lastImeEndTick = 0;
+                    wchar_t initBuf[MAX_PATH] = { 0 };
+                    GetWindowTextW(hEdit, initBuf, MAX_PATH);
+                    pThis->m_editInitialText = initBuf;
                     SetWindowSubclass(hEdit, FileListView::EditSubclassProc, 1, (DWORD_PTR)pThis);
                     SendMessageW(hEdit, WM_SETFONT, (WPARAM)pThis->m_hFontText, TRUE);
 
@@ -3877,7 +4031,30 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 std::wstring dimStr = item.isFolder ? L"" : pThis->GetDimensions(item.fullPath);
 
                                 SetTextColor(hdc, Theme::Get().ClrTextSecondary());
-                                if (item.isFolder) {
+                                if (item.isDrive) {
+                                    // Drive in Content view:
+                                    // Col 2 Line 1: 类型
+                                    std::wstring col2Line1 = item.typeName;
+                                    if (!col2Line1.empty()) {
+                                        RECT rcCol2L1 = { col2Left, line1Top, col2Right, line1Bottom };
+                                        DrawTextW(hdc, col2Line1.c_str(), -1, &rcCol2L1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                                    }
+                                    // Col 3: capacity text + progress bar
+                                    uint64_t freeBytes = 0, totalBytes = 0;
+                                    if (ShellUtils::GetDriveSpace(item.fullPath, freeBytes, totalBytes) && totalBytes > 0) {
+                                        wchar_t spaceText[128];
+                                        StringCchPrintfW(spaceText, 128, L"%s 可用 / 共 %s",
+                                                         Util::FormatBytes(freeBytes).c_str(),
+                                                         Util::FormatBytes(totalBytes).c_str());
+                                        RECT rcCol3L1 = { col3Left, line1Top, col3Right, line1Bottom };
+                                        DrawTextW(hdc, spaceText, -1, &rcCol3L1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                                        int barH = Theme::Get().Scale(6, pThis->m_hwnd);
+                                        int barY = line2Top + (lineH - barH) / 2;
+                                        RECT barRc = { col3Left, barY, col3Right, barY + barH };
+                                        DrawDriveCapacityBar(hdc, barRc, freeBytes, totalBytes);
+                                    }
+                                } else if (item.isFolder) {
                                     // Folder:
                                     // Col 2: blank
                                     // Col 3: Line 1: 修改日期 (vertically aligned with folder name on Line 1)
@@ -3962,13 +4139,21 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 rcLabel.top = rcIcon.bottom + Theme::Get().Scale(4, pThis->m_hwnd);
                                 rcLabel.bottom = rcCell.bottom - Theme::Get().Scale(4, pThis->m_hwnd);
 
+                                uint64_t driveFree = 0, driveTotal = 0;
+                                bool hasDriveSpace = item.isDrive && ShellUtils::GetDriveSpace(item.fullPath, driveFree, driveTotal) && driveTotal > 0;
+                                RECT rcCalc = rcLabel;
+                                HGDIOBJ tmpFont = SelectObject(hdc, pThis->m_hFontText);
+                                DrawTextW(hdc, item.name.c_str(), -1, &rcCalc, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
+                                SelectObject(hdc, tmpFont);
+                                int maxNameH = hasDriveSpace ? Theme::Get().Scale(34, pThis->m_hwnd) : (rcLabel.bottom - rcLabel.top);
+                                int nameH = std::min<int>(rcCalc.bottom - rcCalc.top, maxNameH);
+
                                 // 3. Selection / hover background snugly enclosing icon and text
                                 if (isSelected || isHot) {
-                                    RECT rcCalc = rcLabel;
-                                    HGDIOBJ tmpFont = SelectObject(hdc, pThis->m_hFontText);
-                                    DrawTextW(hdc, item.name.c_str(), -1, &rcCalc, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
-                                    SelectObject(hdc, tmpFont);
-                                    int textBottom = rcLabel.top + (rcCalc.bottom - rcCalc.top) + Theme::Get().Scale(4, pThis->m_hwnd);
+                                    int textBottom = rcLabel.top + nameH + Theme::Get().Scale(4, pThis->m_hwnd);
+                                    if (hasDriveSpace) {
+                                        textBottom += Theme::Get().Scale(22, pThis->m_hwnd);
+                                    }
                                     if (textBottom > rcCell.bottom) textBottom = rcCell.bottom;
                                     RECT rcHl = { rcCell.left + 2, rcCell.top + 2, rcCell.right - 2, textBottom };
                                     HBRUSH hbr = isSelected ? Theme::Get().BrushSelected() : Theme::Get().BrushHover();
@@ -4074,14 +4259,110 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                     ShellUtils::BlendRectWithColor(hdc, rcIcon, bgClr, alpha);
                                 }
 
-                                // 5. Multi-line auto-wrapped filename
+                                // 5. Multi-line auto-wrapped filename + drive space info
                                 SetBkMode(hdc, TRANSPARENT);
                                 SetTextColor(hdc, Theme::Get().ClrTextPrimary());
                                 HGDIOBJ oldFont = SelectObject(hdc, pThis->m_hFontText);
-                                DrawTextW(hdc, item.name.c_str(), -1, &rcLabel,
+                                RECT rcNameDraw = rcLabel;
+                                if (hasDriveSpace) {
+                                    rcNameDraw.bottom = rcNameDraw.top + nameH;
+                                }
+                                DrawTextW(hdc, item.name.c_str(), -1, &rcNameDraw,
                                           DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                                if (hasDriveSpace) {
+                                    int barW = std::min<int>(cellW - Theme::Get().Scale(18, pThis->m_hwnd), Theme::Get().Scale(104, pThis->m_hwnd));
+                                    int barX = rcCell.left + (cellW - barW) / 2;
+                                    int barY = rcNameDraw.bottom + Theme::Get().Scale(3, pThis->m_hwnd);
+                                    int barH = Theme::Get().Scale(5, pThis->m_hwnd);
+                                    if (barY + barH < rcCell.bottom - Theme::Get().Scale(14, pThis->m_hwnd)) {
+                                        RECT barRc = { barX, barY, barX + barW, barY + barH };
+                                        DrawDriveCapacityBar(hdc, barRc, driveFree, driveTotal);
+
+                                        wchar_t spaceText[64];
+                                        StringCchPrintfW(spaceText, 64, L"%s 可用", Util::FormatBytes(driveFree).c_str());
+                                        RECT rcSpace = { rcLabel.left, barRc.bottom + Theme::Get().Scale(2, pThis->m_hwnd), rcLabel.right, rcCell.bottom - Theme::Get().Scale(2, pThis->m_hwnd) };
+                                        SetTextColor(hdc, Theme::Get().ClrTextSecondary());
+                                        DrawTextW(hdc, spaceText, -1, &rcSpace, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                                    }
+                                }
                                 SelectObject(hdc, oldFont);
 
+                                return CDRF_SKIPDEFAULT;
+                            }
+                        }
+                    }
+
+                    if (pThis->m_viewMode == 6) { // Tiles view (平铺) - Explorer-style drive tile with capacity bar
+                        int row = (int)pcd->nmcd.dwItemSpec;
+                        if (row >= 0 && row < (int)pThis->m_filteredIndices.size()) {
+                            int idx = pThis->m_filteredIndices[row];
+                            if (idx >= 0 && idx < (int)pThis->m_allItems.size() && pThis->m_allItems[idx].isDrive) {
+                                const auto& item = pThis->m_allItems[idx];
+                                HDC hdc = pcd->nmcd.hdc;
+                                RECT rcItem = { 0 };
+                                ListView_GetItemRect(pThis->m_hwnd, row, &rcItem, LVIR_BOUNDS);
+                                bool isSelected = (ListView_GetItemState(pThis->m_hwnd, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                                bool isHot = (row == pThis->m_hoverItem) || (pcd->nmcd.uItemState & CDIS_HOT) != 0 || (ListView_GetItemState(pThis->m_hwnd, row, LVIS_DROPHILITED) & LVIS_DROPHILITED) != 0;
+
+                                HBRUSH hbrBg = isSelected ? Theme::Get().BrushSelected() : (isHot ? Theme::Get().BrushHover() : Theme::Get().BrushBackground());
+                                FillRect(hdc, &rcItem, hbrBg);
+
+                                int iconDim = Theme::Get().Scale(40, pThis->m_hwnd);
+                                int iconX = rcItem.left + Theme::Get().Scale(8, pThis->m_hwnd);
+                                int iconY = rcItem.top + (rcItem.bottom - rcItem.top - iconDim) / 2;
+                                HIMAGELIST himl = ShellUtils::GetSystemImageList(SHIL_EXTRALARGE);
+                                if (himl) {
+                                    HICON hIcon = ImageList_GetIcon(himl, item.iconIndex, ILD_TRANSPARENT);
+                                    if (hIcon) {
+                                        DrawIconEx(hdc, iconX, iconY, hIcon, iconDim, iconDim, 0, nullptr, DI_NORMAL);
+                                        DestroyIcon(hIcon);
+                                    }
+                                }
+
+                                int textLeft = iconX + iconDim + Theme::Get().Scale(10, pThis->m_hwnd);
+                                int textRight = rcItem.right - Theme::Get().Scale(8, pThis->m_hwnd);
+                                SetBkMode(hdc, TRANSPARENT);
+                                HGDIOBJ oldFont = SelectObject(hdc, pThis->m_hFontText);
+
+                                uint64_t freeBytes = 0, totalBytes = 0;
+                                bool hasSpace = ShellUtils::GetDriveSpace(item.fullPath, freeBytes, totalBytes) && totalBytes > 0;
+
+                                int tileH = rcItem.bottom - rcItem.top;
+                                int lineH = Theme::Get().Scale(16, pThis->m_hwnd);
+                                if (hasSpace) {
+                                    int barH = Theme::Get().Scale(7, pThis->m_hwnd);
+                                    int totalH = lineH * 2 + barH + Theme::Get().Scale(6, pThis->m_hwnd);
+                                    int y0 = rcItem.top + std::max<int>(2, (tileH - totalH) / 2);
+
+                                    RECT rcName = { textLeft, y0, textRight, y0 + lineH };
+                                    SetTextColor(hdc, Theme::Get().ClrTextPrimary());
+                                    DrawTextW(hdc, item.name.c_str(), -1, &rcName, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                                    int barY = rcName.bottom + Theme::Get().Scale(3, pThis->m_hwnd);
+                                    RECT barRc = { textLeft, barY, textRight, barY + barH };
+                                    DrawDriveCapacityBar(hdc, barRc, freeBytes, totalBytes);
+
+                                    wchar_t spaceText[128];
+                                    StringCchPrintfW(spaceText, 128, L"%s 可用，共 %s",
+                                                     Util::FormatBytes(freeBytes).c_str(),
+                                                     Util::FormatBytes(totalBytes).c_str());
+                                    RECT rcSpace = { textLeft, barRc.bottom + Theme::Get().Scale(3, pThis->m_hwnd), textRight, rcItem.bottom - 2 };
+                                    SetTextColor(hdc, Theme::Get().ClrTextSecondary());
+                                    DrawTextW(hdc, spaceText, -1, &rcSpace, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                                } else {
+                                    int totalH = lineH * 2 + Theme::Get().Scale(2, pThis->m_hwnd);
+                                    int y0 = rcItem.top + std::max<int>(2, (tileH - totalH) / 2);
+                                    RECT rcName = { textLeft, y0, textRight, y0 + lineH };
+                                    SetTextColor(hdc, Theme::Get().ClrTextPrimary());
+                                    DrawTextW(hdc, item.name.c_str(), -1, &rcName, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                                    RECT rcType = { textLeft, rcName.bottom + Theme::Get().Scale(2, pThis->m_hwnd), textRight, rcItem.bottom - 2 };
+                                    SetTextColor(hdc, Theme::Get().ClrTextSecondary());
+                                    DrawTextW(hdc, item.typeName.c_str(), -1, &rcType, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                                }
+
+                                SelectObject(hdc, oldFont);
                                 return CDRF_SKIPDEFAULT;
                             }
                         }
@@ -4246,22 +4527,7 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 barRc.top = rcSub.bottom - Theme::Get().Scale(6, pThis->m_hwnd);
                                 barRc.bottom = rcSub.bottom - Theme::Get().Scale(2, pThis->m_hwnd);
                                 barRc.right -= Theme::Get().Scale(16, pThis->m_hwnd);
-
-                                HBRUSH hbrBg = Theme::Get().BrushHover();
-                                FillRect(hdc, &barRc, hbrBg);
-
-                                uint64_t used = totalBytes - freeBytes;
-                                int barW = barRc.right - barRc.left;
-                                int fillW = (int)((used * barW) / totalBytes);
-
-                                RECT fillRc = barRc;
-                                fillRc.right = fillRc.left + fillW;
-
-                                bool warning = (used * 100 / totalBytes) >= 90;
-                                COLORREF barClr = warning ? RGB(232, 17, 35) : Theme::Get().ClrAccent();
-                                HBRUSH hbrFill = CreateSolidBrush(barClr);
-                                FillRect(hdc, &fillRc, hbrFill);
-                                DeleteObject(hbrFill);
+                                DrawDriveCapacityBar(hdc, barRc, freeBytes, totalBytes);
 
                                 SelectObject(hdc, oldFont);
                                 return CDRF_SKIPDEFAULT;
@@ -4390,7 +4656,10 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                     if (!pThis->m_pendingSelectPath.empty()) {
                         std::wstring target = pThis->m_pendingSelectPath;
                         pThis->m_pendingSelectPath.clear();
+                        bool doRename = pThis->m_pendingRenameAfterSelect;
+                        pThis->m_pendingRenameAfterSelect = false;
                         pThis->SelectItemByPath(target);
+                        if (doRename) pThis->StartRename();
                     }
                     pThis->NotifyStatus();
                     pThis->m_watcher.Watch(pThis->m_currentPath, pThis->m_hwnd, WM_NOTIFY_DIR_CHANGED);
@@ -4407,7 +4676,10 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                     pThis->m_allItems.clear();
                     pThis->ApplyFilter();
                     if (pThis->onStatusText) {
-                        pThis->onStatusText(I18n::Get().Pick(L"无法访问网络共享路径", L"無法存取網路共用路徑", L"Cannot access network share", L"ネットワーク共有にアクセスできません"));
+                        bool isVirt = ShellUtils::IsVirtualShellPath(pThis->m_currentPath);
+                        pThis->onStatusText(isVirt
+                            ? I18n::Get().Pick(L"无法访问便携设备（可能已断开连接）", L"無法存取可攜式裝置（可能已中斷連線）", L"Cannot access portable device (may be disconnected)", L"ポータブル デバイスにアクセスできません（切断された可能性があります）")
+                            : I18n::Get().Pick(L"无法访问路径（设备或网络可能已断开）", L"無法存取路徑（裝置或網路可能已中斷）", L"Cannot access path (device or network may be disconnected)", L"パスにアクセスできません（デバイスまたはネットワークが切断された可能性があります）"));
                     }
                 }
             }

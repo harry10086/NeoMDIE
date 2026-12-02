@@ -15,7 +15,7 @@
 
 namespace ModernDialogs {
 
-static const wchar_t* CURRENT_VERSION = L"v1.1.6";
+static const wchar_t* CURRENT_VERSION = L"v1.1.7";
 static const wchar_t* REPO_URL = L"https://github.com/harry10086/NeoMDIE";
 static const wchar_t* RELEASES_URL = L"https://github.com/harry10086/NeoMDIE/releases";
 static const wchar_t* AUTHOR_URL = L"https://mianao.info";
@@ -199,7 +199,7 @@ static LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         Theme::DrawSmoothRoundRect(memDC, rcPill, Theme::Get().Scale(11, hwnd), pillBg, Theme::Get().ClrAccent(), 1.0f);
         SelectObject(memDC, hBoldFont);
         SetTextColor(memDC, Theme::Get().ClrAccent());
-        DrawTextW(memDC, L"v1.1.6 (x64)", -1, &rcPill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(memDC, L"v1.1.7 (x64)", -1, &rcPill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // Subtitle
         SelectObject(memDC, hUiFont);

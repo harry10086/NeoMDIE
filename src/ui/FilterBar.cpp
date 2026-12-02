@@ -36,6 +36,13 @@ HWND FilterBar::Create(HWND hwndParent, int id) {
         m_hwnd, (HMENU)101, hInst, nullptr
     );
 
+    m_hwndClearBtn = CreateWindowExW(
+        0, L"BUTTON", L"",
+        WS_CHILD | BS_OWNERDRAW,
+        0, 0, 20, 22,
+        m_hwnd, (HMENU)103, hInst, nullptr
+    );
+
     m_hwndOptBtn = CreateWindowExW(
         0, L"BUTTON", L"⚙",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
@@ -43,6 +50,7 @@ HWND FilterBar::Create(HWND hwndParent, int id) {
         m_hwnd, (HMENU)102, hInst, nullptr
     );
 
+    Theme::Get().ApplyToWindow(m_hwndClearBtn);
     Theme::Get().ApplyToWindow(m_hwndOptBtn);
     SendMessageW(m_hwndOptBtn, WM_SETFONT, (WPARAM)Theme::Get().GetUIFont(m_hwnd), TRUE);
 
@@ -59,8 +67,33 @@ void FilterBar::UpdateLanguage() {
     }
 }
 
+void FilterBar::UpdateClearButton() {
+    if (!m_hwnd || !m_hwndEdit || !m_hwndClearBtn) return;
+    bool hasText = !GetText().empty();
+    if (hasText != m_hasText) {
+        m_hasText = hasText;
+        ShowWindow(m_hwndClearBtn, hasText ? SW_SHOW : SW_HIDE);
+        RECT rc;
+        GetClientRect(m_hwnd, &rc);
+        int width = rc.right - rc.left;
+        int height = rc.bottom - rc.top;
+        if (width > 0 && height > 0) {
+            int optW = Theme::Get().Scale(24, m_hwnd);
+            int clearW = hasText ? Theme::Get().Scale(20, m_hwnd) : 0;
+            int padLeft = Theme::Get().Scale(28, m_hwnd);
+            int rightPad = Theme::Get().Scale(6, m_hwnd) + (hasText ? Theme::Get().Scale(2, m_hwnd) : 0);
+            int editW = (std::max)(20, width - optW - clearW - padLeft - rightPad);
+            RECT rcEdit;
+            GetWindowRect(m_hwndEdit, &rcEdit);
+            MapWindowPoints(nullptr, m_hwnd, (LPPOINT)&rcEdit, 2);
+            MoveWindow(m_hwndEdit, padLeft, rcEdit.top, editW, rcEdit.bottom - rcEdit.top, TRUE);
+        }
+    }
+}
+
 void FilterBar::Clear() {
     SetWindowTextW(m_hwndEdit, L"");
+    UpdateClearButton();
 }
 
 void FilterBar::SetText(const std::wstring& text) {
@@ -68,6 +101,7 @@ void FilterBar::SetText(const std::wstring& text) {
         m_suppressNotify = true;
         SetWindowTextW(m_hwndEdit, text.c_str());
         m_suppressNotify = false;
+        UpdateClearButton();
     }
 }
 
@@ -87,8 +121,10 @@ void FilterBar::UpdateLayout(int x, int y, int width, int height) {
         MoveWindow(m_hwnd, x, y, width, height, TRUE);
         int insetY = Theme::Get().Scale(2, m_hwnd);
         int optW = Theme::Get().Scale(24, m_hwnd);
+        m_hasText = !GetText().empty();
+        int clearW = Theme::Get().Scale(20, m_hwnd);
         int padLeft = Theme::Get().Scale(28, m_hwnd);
-        int editW = width - optW - padLeft - Theme::Get().Scale(6, m_hwnd);
+        int editW = (std::max)(20, width - optW - (m_hasText ? clearW + Theme::Get().Scale(2, m_hwnd) : 0) - padLeft - Theme::Get().Scale(6, m_hwnd));
 
         int fontH = Theme::Get().Scale(16, m_hwnd);
         if (m_hwndEdit) {
@@ -109,9 +145,14 @@ void FilterBar::UpdateLayout(int x, int y, int width, int height) {
         if (m_hwndEdit) {
             MoveWindow(m_hwndEdit, padLeft, editY, editW, editH, TRUE);
         }
+        int optH = height - insetY * 2 - Theme::Get().Scale(4, m_hwnd);
+        int optY = (height - optH) / 2;
+        if (m_hwndClearBtn) {
+            MoveWindow(m_hwndClearBtn, width - optW - clearW - Theme::Get().Scale(6, m_hwnd),
+                       optY, clearW, optH, TRUE);
+            ShowWindow(m_hwndClearBtn, m_hasText ? SW_SHOW : SW_HIDE);
+        }
         if (m_hwndOptBtn) {
-            int optH = height - insetY * 2 - Theme::Get().Scale(4, m_hwnd);
-            int optY = (height - optH) / 2;
             MoveWindow(m_hwndOptBtn, width - optW - Theme::Get().Scale(4, m_hwnd),
                        optY, optW, optH, TRUE);
         }
@@ -190,7 +231,15 @@ LRESULT CALLBACK FilterBar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (id == 102 && pThis) {
             pThis->ShowOptionsMenu();
             return 0;
+        } else if (id == 103 && pThis) {
+            pThis->Clear();
+            if (pThis->onFilterChanged) {
+                pThis->onFilterChanged(L"", pThis->m_searchSubfolders, pThis->m_matchCase);
+            }
+            pThis->SetFocus();
+            return 0;
         } else if (id == 101 && code == EN_CHANGE && pThis) {
+            pThis->UpdateClearButton();
             if (!pThis->m_suppressNotify && pThis->onFilterChanged) {
                 pThis->onFilterChanged(pThis->GetText(), pThis->m_searchSubfolders, pThis->m_matchCase);
             }
@@ -200,6 +249,28 @@ LRESULT CALLBACK FilterBar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT* pdis = (DRAWITEMSTRUCT*)lParam;
+        if (pdis && pdis->CtlID == 103) {
+            bool isDown = (pdis->itemState & ODS_SELECTED);
+            COLORREF boxBg = Theme::Get().IsDarkMode() ? RGB(32, 33, 36) : RGB(241, 243, 244);
+            HBRUSH hClearBg = CreateSolidBrush(boxBg);
+            FillRect(pdis->hDC, &pdis->rcItem, hClearBg);
+            DeleteObject(hClearBg);
+
+            if (isDown) {
+                int rad = Theme::Get().Scale(6, hwnd);
+                Theme::Get().DrawSmoothRoundRect(pdis->hDC, pdis->rcItem, rad, Theme::Get().ClrSelected(), Theme::Get().ClrBorder(), 1.0f);
+            }
+
+            SetBkMode(pdis->hDC, TRANSPARENT);
+            SetTextColor(pdis->hDC, Theme::Get().ClrTextSecondary());
+            HFONT hIconFont = Theme::Get().GetIconFont(10, hwnd);
+            HGDIOBJ oldFont = SelectObject(pdis->hDC, hIconFont);
+            wchar_t xGlyph[2] = { (wchar_t)0xE711, 0 };
+            DrawTextW(pdis->hDC, xGlyph, 1, &pdis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(pdis->hDC, oldFont);
+            DeleteObject(hIconFont);
+            return TRUE;
+        }
         if (pdis && pdis->CtlID == 102) {
             bool isDown = (pdis->itemState & ODS_SELECTED);
             COLORREF boxBg = Theme::Get().IsDarkMode() ? RGB(32, 33, 36) : RGB(241, 243, 244);

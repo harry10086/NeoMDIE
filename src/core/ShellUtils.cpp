@@ -909,7 +909,78 @@ void ClearDriveIconCache() {
     s_driveIconCache.clear();
 }
 
-void EnumerateDrives(std::vector<NeoShellItem>& outDrives) {
+void EnumerateVirtualDevices(std::vector<NeoShellItem>& outDevices) {
+    UINT oldErrMode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    IShellItem* pComputer = nullptr;
+    HRESULT hrComp = SHGetKnownFolderItem(FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, NULL, IID_PPV_ARGS(&pComputer));
+    if (FAILED(hrComp)) {
+        hrComp = SHCreateItemFromParsingName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", NULL, IID_PPV_ARGS(&pComputer));
+    }
+    if (SUCCEEDED(hrComp) && pComputer) {
+        IEnumShellItems* pEnum = nullptr;
+        if (SUCCEEDED(pComputer->BindToHandler(NULL, BHID_EnumItems, IID_PPV_ARGS(&pEnum))) && pEnum) {
+            IShellItem* pItem = nullptr;
+            ULONG fetched = 0;
+            while (pEnum->Next(1, &pItem, &fetched) == S_OK && pItem) {
+                LPWSTR pszFsPath = nullptr;
+                HRESULT hrFs = pItem->GetDisplayName(SIGDN_FILESYSPATH, &pszFsPath);
+                if (SUCCEEDED(hrFs) && pszFsPath) {
+                    bool isDriveLetter = (wcslen(pszFsPath) >= 2 && pszFsPath[1] == L':');
+                    CoTaskMemFree(pszFsPath);
+                    if (isDriveLetter) {
+                        pItem->Release();
+                        continue;
+                    }
+                }
+
+                PIDLIST_ABSOLUTE pidl = nullptr;
+                if (SUCCEEDED(SHGetIDListFromObject(pItem, &pidl)) && pidl) {
+                    LPWSTR pszName = nullptr;
+                    pItem->GetDisplayName(SIGDN_NORMALDISPLAY, &pszName);
+                    std::wstring devName = (pszName && pszName[0]) ? pszName : L"";
+                    if (pszName) CoTaskMemFree(pszName);
+
+                    SFGAOF attrs = 0;
+                    pItem->GetAttributes(SFGAO_FOLDER | SFGAO_STORAGE | SFGAO_STREAM, &attrs);
+                    bool isFolder = (attrs & (SFGAO_FOLDER | SFGAO_STORAGE)) != 0;
+
+                    if (isFolder && !devName.empty() && devName != L"Desktop" && devName != L"桌面") {
+                        SHFILEINFOW sfi = { 0 };
+                        SHGetFileInfoW((LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_TYPENAME);
+
+                        NeoShellItem devItem;
+                        devItem.name = devName;
+                        devItem.fullPath = PidlToHex(pidl);
+                        devItem.isFolder = true;
+                        devItem.isDrive = false;
+                        devItem.attributes = FILE_ATTRIBUTE_DIRECTORY;
+                        devItem.typeName = (sfi.szTypeName[0] != L'\0') ? sfi.szTypeName : I18n::Get().T(StringId::DriveRemovable);
+                        devItem.iconIndex = sfi.iIcon;
+                        devItem.size = 0;
+
+                        bool dup = false;
+                        for (const auto& ex : outDevices) {
+                            if (ex.name == devItem.name || ex.fullPath == devItem.fullPath) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            outDevices.push_back(devItem);
+                        }
+                    }
+                    ILFree(pidl);
+                }
+                pItem->Release();
+            }
+            pEnum->Release();
+        }
+        pComputer->Release();
+    }
+    SetErrorMode(oldErrMode);
+}
+
+void EnumerateDrives(std::vector<NeoShellItem>& outDrives, bool includeVirtualDevices) {
     wchar_t driveStrings[512] = { 0 };
     DWORD len = GetLogicalDriveStringsW(512, driveStrings);
     if (len == 0) return;
@@ -965,90 +1036,35 @@ void EnumerateDrives(std::vector<NeoShellItem>& outDrives) {
             item.iconIndex = GetItemIconIndex(pDrive, FILE_ATTRIBUTE_DIRECTORY, true);
         }
 
-        ULARGE_INTEGER freeBytes, totalBytes, totalFree;
-        if (GetDiskFreeSpaceExW(pDrive, &freeBytes, &totalBytes, &totalFree)) {
-            item.size = totalBytes.QuadPart;
+        if (driveType != DRIVE_REMOTE) {
+            ULARGE_INTEGER freeBytes, totalBytes, totalFree;
+            if (GetDiskFreeSpaceExW(pDrive, &freeBytes, &totalBytes, &totalFree)) {
+                item.size = totalBytes.QuadPart;
+            }
         }
 
         outDrives.push_back(item);
         pDrive += wcslen(pDrive) + 1;
     }
 
-    // Also enumerate Portable Devices / MTP / Shell virtual devices under This PC
-    IShellItem* pComputer = nullptr;
-    HRESULT hrComp = SHGetKnownFolderItem(FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, NULL, IID_PPV_ARGS(&pComputer));
-    if (FAILED(hrComp)) {
-        hrComp = SHCreateItemFromParsingName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", NULL, IID_PPV_ARGS(&pComputer));
-    }
-    if (SUCCEEDED(hrComp) && pComputer) {
-        IEnumShellItems* pEnum = nullptr;
-        if (SUCCEEDED(pComputer->BindToHandler(NULL, BHID_EnumItems, IID_PPV_ARGS(&pEnum))) && pEnum) {
-            IShellItem* pItem = nullptr;
-            ULONG fetched = 0;
-            while (pEnum->Next(1, &pItem, &fetched) == S_OK && pItem) {
-                LPWSTR pszFsPath = nullptr;
-                HRESULT hrFs = pItem->GetDisplayName(SIGDN_FILESYSPATH, &pszFsPath);
-                if (SUCCEEDED(hrFs) && pszFsPath) {
-                    bool alreadyHave = false;
-                    for (const auto& existing : outDrives) {
-                        if (_wcsnicmp(existing.fullPath.c_str(), pszFsPath, 2) == 0) {
-                            alreadyHave = true;
-                            break;
-                        }
-                    }
-                    CoTaskMemFree(pszFsPath);
-                    if (alreadyHave) {
-                        pItem->Release();
-                        continue;
-                    }
-                }
-
-                PIDLIST_ABSOLUTE pidl = nullptr;
-                if (SUCCEEDED(SHGetIDListFromObject(pItem, &pidl)) && pidl) {
-                    LPWSTR pszName = nullptr;
-                    pItem->GetDisplayName(SIGDN_NORMALDISPLAY, &pszName);
-                    std::wstring devName = (pszName && pszName[0]) ? pszName : L"";
-                    if (pszName) CoTaskMemFree(pszName);
-
-                    SFGAOF attrs = 0;
-                    pItem->GetAttributes(SFGAO_FOLDER | SFGAO_STORAGE | SFGAO_STREAM, &attrs);
-                    bool isFolder = (attrs & (SFGAO_FOLDER | SFGAO_STORAGE)) != 0;
-
-                    if (isFolder && !devName.empty() && devName != L"Desktop" && devName != L"桌面") {
-                        SHFILEINFOW sfi = { 0 };
-                        SHGetFileInfoW((LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_TYPENAME);
-
-                        NeoShellItem devItem;
-                        devItem.name = devName;
-                        devItem.fullPath = PidlToHex(pidl);
-                        devItem.isFolder = true;
-                        devItem.isDrive = false;
-                        devItem.attributes = FILE_ATTRIBUTE_DIRECTORY;
-                        devItem.typeName = (sfi.szTypeName[0] != L'\0') ? sfi.szTypeName : I18n::Get().T(StringId::DriveRemovable);
-                        devItem.iconIndex = sfi.iIcon;
-                        devItem.size = 0;
-
-                        bool dup = false;
-                        for (const auto& ex : outDrives) {
-                            if (ex.name == devItem.name || ex.fullPath == devItem.fullPath) {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (!dup) {
-                            outDrives.push_back(devItem);
-                        }
-                    }
-                    ILFree(pidl);
-                }
-                pItem->Release();
-            }
-            pEnum->Release();
-        }
-        pComputer->Release();
-    }
-
     SetErrorMode(oldErrMode);
+
+    if (includeVirtualDevices) {
+        std::vector<NeoShellItem> virtDevices;
+        EnumerateVirtualDevices(virtDevices);
+        for (auto& devItem : virtDevices) {
+            bool dup = false;
+            for (const auto& ex : outDrives) {
+                if (ex.name == devItem.name || ex.fullPath == devItem.fullPath) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                outDrives.push_back(std::move(devItem));
+            }
+        }
+    }
 }
 
 bool IsVirtualShellPath(const std::wstring& path) {
@@ -1136,7 +1152,7 @@ bool GetCachedShellNamespace(const std::wstring& path, bool showHidden, std::vec
     auto it = s_shellNamespaceCache.find(path);
     if (it != s_shellNamespaceCache.end()) {
         DWORD now = GetTickCount();
-        if (now - it->second.tickCount < 20000 &&
+        if (now - it->second.tickCount < 300000 &&
             it->second.showHidden == showHidden &&
             it->second.hideDotFiles == hideDotFiles) {
             outItems = it->second.items;
@@ -1155,6 +1171,43 @@ void InvalidateVirtualShellCache(const std::wstring& path) {
     }
 }
 
+static bool IsVirtualDeviceStillConnected(PCIDLIST_ABSOLUTE targetPidl) {
+    if (!targetPidl) return false;
+    PIDLIST_ABSOLUTE pidlComp = nullptr;
+    if (FAILED(SHGetKnownFolderIDList(FOLDERID_ComputerFolder, 0, nullptr, &pidlComp)) || !pidlComp) {
+        return true; // Fallback: cannot verify, allow enumeration
+    }
+    if (!ILIsParent(pidlComp, targetPidl, FALSE)) {
+        ILFree(pidlComp);
+        return true; // Not under This PC
+    }
+    ILFree(pidlComp);
+
+    bool found = false;
+    IShellItem* pComputer = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&pComputer))) && pComputer) {
+        IEnumShellItems* pEnum = nullptr;
+        if (SUCCEEDED(pComputer->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&pEnum))) && pEnum) {
+            IShellItem* pItem = nullptr;
+            ULONG fetched = 0;
+            while (pEnum->Next(1, &pItem, &fetched) == S_OK && pItem) {
+                PIDLIST_ABSOLUTE childPidl = nullptr;
+                if (SUCCEEDED(SHGetIDListFromObject(pItem, &childPidl)) && childPidl) {
+                    if (ILIsEqual(childPidl, targetPidl) || ILIsParent(childPidl, targetPidl, FALSE)) {
+                        found = true;
+                    }
+                    ILFree(childPidl);
+                }
+                pItem->Release();
+                if (found) break;
+            }
+            pEnum->Release();
+        }
+        pComputer->Release();
+    }
+    return found;
+}
+
 bool EnumerateShellNamespace(const std::wstring& path, bool showHidden, std::vector<NeoShellItem>& outItems, bool hideDotFiles) {
     if (GetCachedShellNamespace(path, showHidden, outItems, hideDotFiles)) {
         return true;
@@ -1163,13 +1216,25 @@ bool EnumerateShellNamespace(const std::wstring& path, bool showHidden, std::vec
     PIDLIST_ABSOLUTE pidl = HexToPidl(path);
     if (!pidl) return false;
 
+    if (!IsVirtualDeviceStillConnected(pidl)) {
+        ILFree(pidl);
+        return false;
+    }
+
     IShellItem* pFolderItem = nullptr;
     HRESULT hr = SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&pFolderItem));
     ILFree(pidl);
     if (FAILED(hr) || !pFolderItem) return false;
 
+    IBindCtx* pbc = nullptr;
+    if (SUCCEEDED(CreateBindCtx(0, &pbc)) && pbc) {
+        BIND_OPTS bo = { sizeof(bo), 0, STGM_READ, 3000 };
+        pbc->SetBindOptions(&bo);
+    }
+
     IEnumShellItems* pEnum = nullptr;
-    hr = pFolderItem->BindToHandler(NULL, BHID_EnumItems, IID_PPV_ARGS(&pEnum));
+    hr = pFolderItem->BindToHandler(pbc, BHID_EnumItems, IID_PPV_ARGS(&pEnum));
+    if (pbc) pbc->Release();
     if (FAILED(hr) || !pEnum) {
         pFolderItem->Release();
         return false;
@@ -1209,7 +1274,15 @@ bool EnumerateShellNamespace(const std::wstring& path, bool showHidden, std::vec
         PIDLIST_ABSOLUTE childPidl = nullptr;
         if (SUCCEEDED(SHGetIDListFromObject(pChild, &childPidl)) && childPidl) {
             SHFILEINFOW sfi = { 0 };
-            SHGetFileInfoW((LPCWSTR)childPidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_TYPENAME);
+            if (isFolder) {
+                SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
+                               SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_TYPENAME);
+            } else {
+                const wchar_t* pExtTmp = PathFindExtensionW(nameStr.c_str());
+                std::wstring dummyName = (pExtTmp && *pExtTmp) ? (std::wstring(L"file") + pExtTmp) : L"file";
+                SHGetFileInfoW(dummyName.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                               SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_TYPENAME);
+            }
 
             NeoShellItem item;
             item.name = nameStr;
@@ -1282,6 +1355,17 @@ bool EnumerateShellNamespace(const std::wstring& path, bool showHidden, std::vec
 }
 
 std::wstring GetVirtualItemDisplayName(const std::wstring& path, bool fullPath) {
+    static std::mutex s_nameCacheMutex;
+    static std::unordered_map<std::wstring, std::wstring> s_nameCache;
+    std::wstring cacheKey = (fullPath ? L"1|" : L"0|") + path;
+    {
+        std::lock_guard<std::mutex> lock(s_nameCacheMutex);
+        auto it = s_nameCache.find(cacheKey);
+        if (it != s_nameCache.end()) {
+            return it->second;
+        }
+    }
+
     PIDLIST_ABSOLUTE pidl = HexToPidl(path);
     if (!pidl) return path;
 
@@ -1320,7 +1404,13 @@ std::wstring GetVirtualItemDisplayName(const std::wstring& path, bool fullPath) 
         }
     }
     pItem->Release();
-    return result.empty() ? path : result;
+    if (!result.empty()) {
+        std::lock_guard<std::mutex> lock(s_nameCacheMutex);
+        if (s_nameCache.size() > 1000) s_nameCache.clear();
+        s_nameCache[cacheKey] = result;
+        return result;
+    }
+    return path;
 }
 
 bool IsWslPath(const std::wstring& path) {
@@ -1747,9 +1837,12 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
         }
     }
 
+    bool isVirtualFirst = IsVirtualShellPath(firstPath);
     PIDLIST_ABSOLUTE pidlFirst = nullptr;
     if (firstPath == L"This PC" || firstPath == L"此电脑" || firstPath == L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
         SHParseDisplayName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", nullptr, &pidlFirst, 0, nullptr);
+    } else if (isVirtualFirst) {
+        pidlFirst = HexToPidl(firstPath);
     } else {
         pidlFirst = ILCreateFromPathW(firstPath.c_str());
         if (!pidlFirst) {
@@ -1772,7 +1865,8 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
 
             std::vector<PIDLIST_ABSOLUTE> extraPidls;
             for (size_t i = 1; i < paths.size(); ++i) {
-                PIDLIST_ABSOLUTE pItem = ILCreateFromPathW(Util::NormalizePath(paths[i]).c_str());
+                std::wstring np = Util::NormalizePath(paths[i]);
+                PIDLIST_ABSOLUTE pItem = IsVirtualShellPath(np) ? HexToPidl(np) : ILCreateFromPathW(np.c_str());
                 if (pItem) {
                     extraPidls.push_back(pItem);
                     childPidls.push_back(ILFindLastID(pItem));
@@ -1788,7 +1882,18 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
                 pContextMenu->QueryInterface(IID_PPV_ARGS(&g_pContextMenu3));
 
                 HMENU hMenu = CreatePopupMenu();
-                bool isDir = PathIsDirectoryW(firstPath.c_str()) != FALSE;
+                bool isDir = false;
+                if (isVirtualFirst) {
+                    IShellItem* psiCheck = CreateShellItemFromPathOrPidl(firstPath);
+                    if (psiCheck) {
+                        SFGAOF attrs = 0;
+                        psiCheck->GetAttributes(SFGAO_FOLDER | SFGAO_STORAGE, &attrs);
+                        isDir = (attrs & (SFGAO_FOLDER | SFGAO_STORAGE)) != 0;
+                        psiCheck->Release();
+                    }
+                } else {
+                    isDir = PathIsDirectoryW(firstPath.c_str()) != FALSE;
+                }
                 auto& i18n = I18n::Get();
 
                 // 1. Elevate NeoMDIE Custom Commands TO THE VERY TOP
@@ -1797,12 +1902,16 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
                     AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_BG_TAB, i18n.Pick(L"在后台新标签页中打开(&B)", L"在背景新分頁中開啟(&B)", L"Open in Background Tab(&B)", L"バックグラウンド タブで開く(&B)"));
                     AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_SPLIT, i18n.Pick(L"在新栏中打开(&S)", L"在新窗格中開啟(&S)", L"Open in New Pane(&S)", L"新しいペインで開く(&S)"));
                     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_PIN_QUICKACCESS, i18n.Pick(L"固定到快速访问(&P)", L"釘選至快速存取(&P)", L"Pin to Quick Access(&P)", L"クイック アクセスにピン留め(&P)"));
+                    if (!isVirtualFirst) {
+                        AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_PIN_QUICKACCESS, i18n.Pick(L"固定到快速访问(&P)", L"釘選至快速存取(&P)", L"Pin to Quick Access(&P)", L"クイック アクセスにピン留め(&P)"));
+                    }
                 }
                 AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_EXPLORER, i18n.Pick(L"在资源管理器中打开(&E)", L"在檔案總管中開啟(&E)", L"Open in File Explorer(&E)", L"エクスプローラーで開く(&E)"));
-                AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_COPY_PATH, i18n.Pick(L"复制完整路径(&A)", L"複製完整路徑(&A)", L"Copy Full Path(&A)", L"フルパスをコピー(&A)"));
-                AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_ADD_LINKS, i18n.Pick(L"添加到链接栏(&L)", L"加入連結列(&L)", L"Add to Links Bar(&L)", L"リンク バーに追加(&L)"));
-                AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_TERMINAL, i18n.Pick(L"打开命令CMD(&C)", L"開啟命令提示字元 CMD(&C)", L"Open CMD(&C)", L"コマンド プロンプトを開く(&C)"));
+                if (!isVirtualFirst) {
+                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_COPY_PATH, i18n.Pick(L"复制完整路径(&A)", L"複製完整路徑(&A)", L"Copy Full Path(&A)", L"フルパスをコピー(&A)"));
+                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_ADD_LINKS, i18n.Pick(L"添加到链接栏(&L)", L"加入連結列(&L)", L"Add to Links Bar(&L)", L"リンク バーに追加(&L)"));
+                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_TERMINAL, i18n.Pick(L"打开命令CMD(&C)", L"開啟命令提示字元 CMD(&C)", L"Open CMD(&C)", L"コマンド プロンプトを開く(&C)"));
+                }
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
                 int topItemsCount = GetMenuItemCount(hMenu);
@@ -1855,14 +1964,28 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
                     }
                     return true;
                 } else if (cmd > 0) {
-                    CMINVOKECOMMANDINFOEX cmi = { 0 };
-                    cmi.cbSize = sizeof(cmi);
-                    cmi.fMask = CMIC_MASK_UNICODE;
-                    cmi.hwnd = hwnd;
-                    cmi.lpVerb = MAKEINTRESOURCEA(cmd - 1);
-                    cmi.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
-                    cmi.nShow = SW_SHOWNORMAL;
-                    pContextMenu->InvokeCommand((LPCMINVOKECOMMANDINFO)&cmi);
+                    wchar_t verbBuf[64] = { 0 };
+                    pContextMenu->GetCommandString((UINT_PTR)(cmd - 1), GCS_VERBW, nullptr, (LPSTR)verbBuf, 64);
+
+                    if (isVirtualFirst && _wcsicmp(verbBuf, L"rename") == 0) {
+                        PostMessageW(hwnd, WM_KEYDOWN, VK_F2, 0);
+                    } else {
+                        CMINVOKECOMMANDINFOEX cmi = { 0 };
+                        cmi.cbSize = sizeof(cmi);
+                        cmi.fMask = CMIC_MASK_UNICODE;
+                        cmi.hwnd = hwnd;
+                        cmi.lpVerb = MAKEINTRESOURCEA(cmd - 1);
+                        cmi.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
+                        cmi.nShow = SW_SHOWNORMAL;
+                        HRESULT hrInv = pContextMenu->InvokeCommand((LPCMINVOKECOMMANDINFO)&cmi);
+                        if (isVirtualFirst && SUCCEEDED(hrInv)) {
+                            if (_wcsicmp(verbBuf, L"delete") == 0 || _wcsicmp(verbBuf, L"cut") == 0 ||
+                                _wcsicmp(verbBuf, L"paste") == 0 || verbBuf[0] == L'\0') {
+                                InvalidateVirtualShellCache();
+                                PostMessageW(hwnd, WM_USER + 1, 0, 0);
+                            }
+                        }
+                    }
                 }
 
                 DestroyMenu(hMenu);
@@ -1990,10 +2113,10 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
     // 5. Complete "新建 (New)" Submenu (Fully synchronized with Windows Explorer + NeoMDIE Markdown)
-    bool canCreate = (!currentDir.empty() && currentDir != L"This PC" && currentDir != L"此电脑" && PathFileExistsW(currentDir.c_str()));
+    bool isVirtualDir = IsVirtualShellPath(currentDir);
+    bool canCreate = (!currentDir.empty() && currentDir != L"This PC" && currentDir != L"此电脑" && (isVirtualDir || PathFileExistsW(currentDir.c_str())));
     if (canCreate) {
         HMENU hSubNew = CreatePopupMenu();
-        const auto& shellNewItems = GetShellNewItems();
 
         auto addMenuItem = [&](UINT cmd, const std::wstring& text, HBITMAP hbm) {
             MENUITEMINFOW mii = { sizeof(mii) };
@@ -2006,19 +2129,22 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
 
         // Standard Top items: Folder & Shortcut
         addMenuItem(CMD_BG_NEW_FOLDER, i18n.Pick(L"文件夹(&F)\tCtrl+Shift+N", L"資料夾(&F)\tCtrl+Shift+N", L"Folder(&F)\tCtrl+Shift+N", L"フォルダー(&F)\tCtrl+Shift+N"), GetShellNewFolderBitmap());
-        addMenuItem(CMD_BG_NEW_SHORTCUT, i18n.Pick(L"快捷方式(&S)", L"捷徑(&S)", L"Shortcut(&S)", L"ショートカット(&S)"), GetShellNewShortcutBitmap());
-        AppendMenuW(hSubNew, MF_SEPARATOR, 0, nullptr);
-
-        // NeoMDIE special item (Markdown) & Standard Text Document
-        addMenuItem(CMD_BG_NEW_MD, i18n.Pick(L"Markdown 文档(&M)", L"Markdown 文件(&M)", L"Markdown Document(&M)", L"Markdown ドキュメント(&M)"), GetShellNewMdBitmap());
-        addMenuItem(CMD_BG_NEW_FILE, i18n.Pick(L"TXT文档(&T)", L"文字文件(&T)", L"TXT Document(&T)", L"テキスト ドキュメント(&T)"), GetShellNewTextBitmap());
-
-        // Full system ShellNew items from registry scan (Office docx/xlsx/pptx/pdf, SolidWorks, Zip, etc.)
-        if (!shellNewItems.empty()) {
+        if (!isVirtualDir) {
+            const auto& shellNewItems = GetShellNewItems();
+            addMenuItem(CMD_BG_NEW_SHORTCUT, i18n.Pick(L"快捷方式(&S)", L"捷徑(&S)", L"Shortcut(&S)", L"ショートカット(&S)"), GetShellNewShortcutBitmap());
             AppendMenuW(hSubNew, MF_SEPARATOR, 0, nullptr);
-            for (size_t i = 0; i < shellNewItems.size() && (CMD_BG_NEW_DYNAMIC_BASE + (UINT)i <= CMD_BG_NEW_DYNAMIC_MAX); ++i) {
-                const auto& it = shellNewItems[i];
-                addMenuItem(CMD_BG_NEW_DYNAMIC_BASE + (UINT)i, it.menuText, it.hBitmap);
+
+            // NeoMDIE special item (Markdown) & Standard Text Document
+            addMenuItem(CMD_BG_NEW_MD, i18n.Pick(L"Markdown 文档(&M)", L"Markdown 文件(&M)", L"Markdown Document(&M)", L"Markdown ドキュメント(&M)"), GetShellNewMdBitmap());
+            addMenuItem(CMD_BG_NEW_FILE, i18n.Pick(L"TXT文档(&T)", L"文字文件(&T)", L"TXT Document(&T)", L"テキスト ドキュメント(&T)"), GetShellNewTextBitmap());
+
+            // Full system ShellNew items from registry scan (Office docx/xlsx/pptx/pdf, SolidWorks, Zip, etc.)
+            if (!shellNewItems.empty()) {
+                AppendMenuW(hSubNew, MF_SEPARATOR, 0, nullptr);
+                for (size_t i = 0; i < shellNewItems.size() && (CMD_BG_NEW_DYNAMIC_BASE + (UINT)i <= CMD_BG_NEW_DYNAMIC_MAX); ++i) {
+                    const auto& it = shellNewItems[i];
+                    addMenuItem(CMD_BG_NEW_DYNAMIC_BASE + (UINT)i, it.menuText, it.hBitmap);
+                }
             }
         }
 
@@ -2031,10 +2157,9 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
     IShellFolder* pFolder = nullptr;
 
     if (canCreate) {
-        IShellItem* pItem = nullptr;
-        HRESULT hr = SHCreateItemFromParsingName(Util::NormalizePath(currentDir).c_str(), nullptr, IID_PPV_ARGS(&pItem));
-        if (SUCCEEDED(hr) && pItem) {
-            hr = pItem->BindToHandler(nullptr, BHID_SFObject, IID_PPV_ARGS(&pFolder));
+        IShellItem* pItem = CreateShellItemFromPathOrPidl(currentDir);
+        if (pItem) {
+            HRESULT hr = pItem->BindToHandler(nullptr, BHID_SFObject, IID_PPV_ARGS(&pFolder));
             if (SUCCEEDED(hr) && pFolder) {
                 pFolder->CreateViewObject(hwnd, IID_PPV_ARGS(&pContextMenu));
             }
@@ -2758,24 +2883,42 @@ bool PasteShortcut(HWND hwnd, const std::wstring& destDir) {
 bool DeleteFiles(HWND hwnd, const std::vector<std::wstring>& paths, bool permanent) {
     if (paths.empty()) return false;
 
+    bool hasVirtual = false;
+    for (const auto& p : paths) {
+        if (IsVirtualShellPath(p)) {
+            hasVirtual = true;
+            break;
+        }
+    }
+
     IFileOperation* pfo = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo));
     if (SUCCEEDED(hr) && pfo) {
-        DWORD flags = permanent ? 0 : (FOF_ALLOWUNDO | FOFX_ADDUNDORECORD);
+        DWORD flags = (permanent || hasVirtual) ? 0 : (FOF_ALLOWUNDO | FOFX_ADDUNDORECORD);
         pfo->SetOperationFlags(flags);
         HWND owner = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
         if (!owner) owner = hwnd;
         pfo->SetOwnerWindow(owner);
 
+        bool anyAdded = false;
         for (const auto& p : paths) {
-            IShellItem* psi = nullptr;
-            if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&psi)))) {
-                pfo->DeleteItem(psi, nullptr);
+            IShellItem* psi = CreateShellItemFromPathOrPidl(p);
+            if (psi) {
+                if (SUCCEEDED(pfo->DeleteItem(psi, nullptr))) {
+                    anyAdded = true;
+                }
                 psi->Release();
             }
         }
-        hr = pfo->PerformOperations();
+        if (anyAdded) {
+            hr = pfo->PerformOperations();
+        } else {
+            hr = E_FAIL;
+        }
         pfo->Release();
+        if (SUCCEEDED(hr) && hasVirtual) {
+            InvalidateVirtualShellCache();
+        }
         return SUCCEEDED(hr);
     }
     return false;
@@ -2784,30 +2927,111 @@ bool DeleteFiles(HWND hwnd, const std::vector<std::wstring>& paths, bool permane
 bool RenameItem(HWND hwnd, const std::wstring& oldPath, const std::wstring& newName) {
     if (oldPath.empty() || newName.empty()) return false;
 
+    bool isVirt = IsVirtualShellPath(oldPath);
     IFileOperation* pfo = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo));
     if (SUCCEEDED(hr) && pfo) {
-        pfo->SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD);
-        pfo->SetOwnerWindow(hwnd);
+        pfo->SetOperationFlags(isVirt ? 0 : (FOF_ALLOWUNDO | FOFX_ADDUNDORECORD));
+        HWND owner = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+        if (!owner) owner = hwnd;
+        pfo->SetOwnerWindow(owner);
 
-        IShellItem* psi = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName(oldPath.c_str(), nullptr, IID_PPV_ARGS(&psi)))) {
+        IShellItem* psi = CreateShellItemFromPathOrPidl(oldPath);
+        if (psi) {
             pfo->RenameItem(psi, newName.c_str(), nullptr);
             psi->Release();
             hr = pfo->PerformOperations();
             pfo->Release();
             if (SUCCEEDED(hr)) {
-                wchar_t dir[MAX_PATH];
-                StringCchCopyW(dir, MAX_PATH, oldPath.c_str());
-                PathRemoveFileSpecW(dir);
-                std::wstring newPath = std::wstring(dir) + L"\\" + newName;
-                RecordRename(oldPath, newPath);
+                if (isVirt) {
+                    InvalidateVirtualShellCache();
+                } else {
+                    wchar_t dir[MAX_PATH];
+                    StringCchCopyW(dir, MAX_PATH, oldPath.c_str());
+                    PathRemoveFileSpecW(dir);
+                    std::wstring newPath = std::wstring(dir) + L"\\" + newName;
+                    RecordRename(oldPath, newPath);
+                }
             }
             return SUCCEEDED(hr);
         }
         pfo->Release();
     }
     return false;
+}
+
+class CNewFolderSink : public CFileOpProgressSink {
+public:
+    std::wstring createdPath;
+    bool isVirtual = false;
+    STDMETHODIMP PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT hrNew, IShellItem* psiNewItem) override {
+        if (SUCCEEDED(hrNew) && psiNewItem) {
+            if (isVirtual) {
+                PIDLIST_ABSOLUTE pidl = nullptr;
+                if (SUCCEEDED(SHGetIDListFromObject(psiNewItem, &pidl)) && pidl) {
+                    createdPath = PidlToHex(pidl);
+                    ILFree(pidl);
+                }
+            } else {
+                LPWSTR psz = nullptr;
+                if (SUCCEEDED(psiNewItem->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+                    createdPath = psz;
+                    CoTaskMemFree(psz);
+                }
+            }
+        }
+        return S_OK;
+    }
+};
+
+bool CreateNewFolder(HWND hwnd, const std::wstring& parentDir, const std::wstring& baseName, std::wstring& outNewPath) {
+    outNewPath.clear();
+    if (parentDir.empty() || baseName.empty()) return false;
+
+    if (!IsVirtualShellPath(parentDir)) {
+        std::wstring newDir = Util::CombinePath(parentDir, baseName);
+        int idx = 2;
+        while (PathFileExistsW(newDir.c_str())) {
+            newDir = Util::CombinePath(parentDir, baseName + L" (" + std::to_wstring(idx++) + L")");
+        }
+        if (CreateDirectoryW(newDir.c_str(), nullptr)) {
+            outNewPath = newDir;
+            return true;
+        }
+        return false;
+    }
+
+    IShellItem* psiParent = CreateShellItemFromPathOrPidl(parentDir);
+    if (!psiParent) return false;
+
+    bool ok = false;
+    IFileOperation* pfo = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        pfo->SetOperationFlags(FOF_RENAMEONCOLLISION | FOF_SILENT);
+        HWND owner = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+        if (!owner) owner = hwnd;
+        pfo->SetOwnerWindow(owner);
+
+        CNewFolderSink* pSink = new CNewFolderSink();
+        pSink->isVirtual = true;
+        DWORD cookie = 0;
+        bool advised = SUCCEEDED(pfo->Advise(pSink, &cookie));
+
+        if (SUCCEEDED(pfo->NewItem(psiParent, FILE_ATTRIBUTE_DIRECTORY, baseName.c_str(), nullptr, nullptr))) {
+            HRESULT hrPerf = pfo->PerformOperations();
+            if (SUCCEEDED(hrPerf)) {
+                outNewPath = pSink->createdPath;
+                InvalidateVirtualShellCache(parentDir);
+                ok = true;
+            }
+        }
+
+        if (advised) pfo->Unadvise(cookie);
+        pSink->Release();
+        pfo->Release();
+    }
+    psiParent->Release();
+    return ok;
 }
 
 enum class UndoActionType {
@@ -3722,7 +3946,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.1.6";
+        const std::wstring currentVer = L"v1.1.7";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

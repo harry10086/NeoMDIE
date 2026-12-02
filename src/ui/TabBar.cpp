@@ -375,10 +375,13 @@ std::wstring TabBar::GetTabPath(int index) const {
 
 void TabBar::SetTabPath(int index, const std::wstring &path) {
   if (index >= 0 && index < (int)m_tabs.size()) {
+    bool samePath = (m_tabs[index].path == path);
     m_tabs[index].path = path;
-    m_tabs[index].title = ShellUtils::GetDisplayName(path);
-    m_tabs[index].iconIndex =
-        ShellUtils::GetItemIconIndex(path, FILE_ATTRIBUTE_DIRECTORY, true);
+    if (!samePath || m_tabs[index].title.empty()) {
+      m_tabs[index].title = ShellUtils::GetDisplayName(path);
+      m_tabs[index].iconIndex =
+          ShellUtils::GetItemIconIndex(path, FILE_ATTRIBUTE_DIRECTORY, true);
+    }
     if (m_tabs[index].panePaths.empty()) {
       m_tabs[index].panePaths.push_back(path);
     } else {
@@ -530,6 +533,8 @@ void TabBar::UpdateTooltip(int index) {
     if (tab.path.empty() || tab.path == L"This PC" || tab.path == L"此电脑" ||
         tab.path == L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
       text = I18n::Get().T(StringId::ThisPC);
+    } else if (ShellUtils::IsVirtualShellPath(tab.path)) {
+      text = !tab.title.empty() ? tab.title : I18n::Get().Pick(L"便携设备", L"可攜式裝置", L"Portable Device", L"ポータブル デバイス");
     } else {
       if (!tab.title.empty() && tab.title != tab.path) {
         text = tab.title + L"\n" + tab.path;

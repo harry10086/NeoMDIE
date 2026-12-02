@@ -112,7 +112,8 @@ namespace ShellUtils {
     bool IsSystemSettingsOrControlPanel(const std::wstring& arg);
 
     bool EnumerateDirectory(const std::wstring& path, bool showHidden, std::vector<NeoShellItem>& outItems, bool hideDotFiles = false);
-    void EnumerateDrives(std::vector<NeoShellItem>& outDrives);
+    void EnumerateDrives(std::vector<NeoShellItem>& outDrives, bool includeVirtualDevices = true);
+    void EnumerateVirtualDevices(std::vector<NeoShellItem>& outDevices);
     void ClearDriveIconCache();
 
     bool OpenItem(HWND hwnd, const std::wstring& path);
@@ -126,6 +127,7 @@ namespace ShellUtils {
     bool PasteShortcut(HWND hwnd, const std::wstring& destDir);
     bool DeleteFiles(HWND hwnd, const std::vector<std::wstring>& paths, bool permanent);
     bool RenameItem(HWND hwnd, const std::wstring& oldPath, const std::wstring& newName);
+    bool CreateNewFolder(HWND hwnd, const std::wstring& parentDir, const std::wstring& baseName, std::wstring& outNewPath);
     bool CanPasteFromClipboard();
     bool GetDriveSpace(const std::wstring& drivePath, uint64_t& outFreeBytes, uint64_t& outTotalBytes);
     bool IsPathCut(const std::wstring& path);

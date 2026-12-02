@@ -27,13 +27,16 @@ private:
     static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 
     void ShowOptionsMenu();
+    void UpdateClearButton();
 
     HWND m_hwnd = nullptr;
     HWND m_hwndEdit = nullptr;
+    HWND m_hwndClearBtn = nullptr;
     HWND m_hwndOptBtn = nullptr;
 
     bool m_searchSubfolders = false;
     bool m_matchCase = false;
     bool m_suppressNotify = false;
     bool m_isFocused = false;
+    bool m_hasText = false;
 };

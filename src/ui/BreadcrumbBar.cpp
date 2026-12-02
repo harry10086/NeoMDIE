@@ -2,6 +2,14 @@
 #include "Theme.h"
 #include "..\core\ShellUtils.h"
 #include "..\core\I18n.h"
+#include <mutex>
+#include <unordered_map>
+#include <thread>
+
+#define WM_BREADCRUMB_SEGMENTS_READY (WM_APP + 20)
+
+static std::mutex s_bcCacheMutex;
+static std::unordered_map<std::wstring, std::vector<BreadcrumbSegment>> s_bcCache;
 
 static const wchar_t* BREADCRUMB_CLASS = L"NeoMDIE_BreadcrumbBar";
 
@@ -71,47 +79,83 @@ void BreadcrumbBar::ParseSegments() {
         root.targetPath = L"This PC";
         m_segments.push_back(root);
 
-        PIDLIST_ABSOLUTE pidl = ShellUtils::HexToPidl(m_currentPath);
-        if (pidl) {
-            IShellItem* pItem = nullptr;
-            if (SUCCEEDED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&pItem))) && pItem) {
-                struct Ancestor {
-                    std::wstring name;
-                    std::wstring targetPath;
-                };
-                std::vector<Ancestor> chain;
-                IShellItem* pCur = pItem;
-                pCur->AddRef();
-                while (pCur) {
-                    LPWSTR pName = nullptr;
-                    pCur->GetDisplayName(SIGDN_NORMALDISPLAY, &pName);
-                    std::wstring nameStr = pName ? pName : L"";
-                    if (pName) CoTaskMemFree(pName);
-
-                    PIDLIST_ABSOLUTE curPidl = nullptr;
-                    if (SUCCEEDED(SHGetIDListFromObject(pCur, &curPidl)) && curPidl) {
-                        chain.push_back({ nameStr, ShellUtils::PidlToHex(curPidl) });
-                        ILFree(curPidl);
-                    }
-
-                    IShellItem* pParent = nullptr;
-                    HRESULT hrParent = pCur->GetParent(&pParent);
-                    pCur->Release();
-                    pCur = SUCCEEDED(hrParent) ? pParent : nullptr;
-                }
-
-                for (int i = (int)chain.size() - 1; i >= 0; --i) {
-                    if (chain[i].name == L"Desktop" || chain[i].name == L"桌面") continue;
-                    if (chain[i].name == L"This PC" || chain[i].name == L"此电脑") continue;
-                    BreadcrumbSegment seg;
-                    seg.name = chain[i].name;
-                    seg.targetPath = chain[i].targetPath;
+        {
+            std::lock_guard<std::mutex> lock(s_bcCacheMutex);
+            auto it = s_bcCache.find(m_currentPath);
+            if (it != s_bcCache.end()) {
+                for (const auto& seg : it->second) {
                     m_segments.push_back(seg);
                 }
-                pItem->Release();
+                return;
             }
-            ILFree(pidl);
         }
+
+        // Immediate placeholder to avoid blocking the UI thread on disconnected MTP/WPD devices
+        BreadcrumbSegment placeholder;
+        placeholder.name = I18n::Get().Pick(L"便携设备", L"可攜式裝置", L"Portable Device", L"ポータブル デバイス");
+        placeholder.targetPath = m_currentPath;
+        m_segments.push_back(placeholder);
+
+        HWND hwnd = m_hwnd;
+        std::wstring targetPath = m_currentPath;
+        std::thread([hwnd, targetPath]() {
+            HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            std::vector<BreadcrumbSegment> resolved;
+            PIDLIST_ABSOLUTE pidl = ShellUtils::HexToPidl(targetPath);
+            if (pidl) {
+                IShellItem* pItem = nullptr;
+                if (SUCCEEDED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&pItem))) && pItem) {
+                    struct Ancestor {
+                        std::wstring name;
+                        std::wstring targetPath;
+                    };
+                    std::vector<Ancestor> chain;
+                    IShellItem* pCur = pItem;
+                    pCur->AddRef();
+                    while (pCur) {
+                        LPWSTR pName = nullptr;
+                        pCur->GetDisplayName(SIGDN_NORMALDISPLAY, &pName);
+                        std::wstring nameStr = pName ? pName : L"";
+                        if (pName) CoTaskMemFree(pName);
+
+                        PIDLIST_ABSOLUTE curPidl = nullptr;
+                        if (SUCCEEDED(SHGetIDListFromObject(pCur, &curPidl)) && curPidl) {
+                            chain.push_back({ nameStr, ShellUtils::PidlToHex(curPidl) });
+                            ILFree(curPidl);
+                        }
+
+                        IShellItem* pParent = nullptr;
+                        HRESULT hrParent = pCur->GetParent(&pParent);
+                        pCur->Release();
+                        pCur = SUCCEEDED(hrParent) ? pParent : nullptr;
+                    }
+
+                    for (int i = (int)chain.size() - 1; i >= 0; --i) {
+                        if (chain[i].name == L"Desktop" || chain[i].name == L"桌面") continue;
+                        if (chain[i].name == L"This PC" || chain[i].name == L"此电脑") continue;
+                        BreadcrumbSegment seg;
+                        seg.name = chain[i].name;
+                        seg.targetPath = chain[i].targetPath;
+                        resolved.push_back(seg);
+                    }
+                    pItem->Release();
+                }
+                ILFree(pidl);
+            }
+            if (SUCCEEDED(hrCom)) {
+                CoUninitialize();
+            }
+            if (!resolved.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(s_bcCacheMutex);
+                    if (s_bcCache.size() > 500) s_bcCache.clear();
+                    s_bcCache[targetPath] = std::move(resolved);
+                }
+                if (IsWindow(hwnd)) {
+                    PostMessageW(hwnd, WM_BREADCRUMB_SEGMENTS_READY, 0, (LPARAM)new std::wstring(targetPath));
+                }
+            }
+        }).detach();
         return;
     }
 
@@ -354,6 +398,17 @@ void BreadcrumbBar::Draw(HDC hdc) {
 
 LRESULT BreadcrumbBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_BREADCRUMB_SEGMENTS_READY: {
+        auto* pPath = (std::wstring*)lParam;
+        if (pPath) {
+            if (*pPath == m_currentPath) {
+                ParseSegments();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            delete pPath;
+        }
+        return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);

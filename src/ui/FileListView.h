@@ -82,6 +82,7 @@ public:
   void PasteShortcut();
   void DeleteSelected(bool permanent);
   void StartRename();
+  void QueueSelectAndRename(const std::wstring& path);
 
   void SetSort(SortColumn col, bool ascending);
   void SetFoldersFirst(bool foldersFirst);
@@ -165,6 +166,7 @@ private:
   bool m_hasPendingRestore = false;
   PaneViewState m_pendingRestoreState;
   std::wstring m_pendingSelectPath;
+  bool m_pendingRenameAfterSelect = false;
 
   std::wstring m_filterQuery;
   std::vector<ColumnId> m_activeColumns;
@@ -180,6 +182,9 @@ private:
   int m_dropHighlightItem = -1;
   bool m_preventRenameOnActivate = false;
   bool m_pendingRefreshAfterRename = false;
+  bool m_imeComposing = false;
+  ULONGLONG m_lastImeEndTick = 0;
+  std::wstring m_editInitialText;
   DropTarget *m_pDropTarget = nullptr;
   void StartDragDrop(int itemIndex);
 
