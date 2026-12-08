@@ -185,6 +185,9 @@ private:
   bool m_imeComposing = false;
   ULONGLONG m_lastImeEndTick = 0;
   std::wstring m_editInitialText;
+  std::wstring m_typeSearchBuf;
+  ULONGLONG m_typeSearchLastTick = 0;
+  void HandleTypeSearchString(const std::wstring& input);
   DropTarget *m_pDropTarget = nullptr;
   void StartDragDrop(int itemIndex);
 

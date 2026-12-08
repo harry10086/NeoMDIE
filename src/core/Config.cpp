@@ -90,6 +90,19 @@ void Config::Load() {
     autoExpandTree = GetPrivateProfileIntW(secGeneral, L"AutoExpandTree", 1, m_iniPath.c_str()) != 0;
     searchSubfoldersDefault = GetPrivateProfileIntW(secGeneral, L"SearchSubfolders", 0, m_iniPath.c_str()) != 0;
     singleInstance = GetPrivateProfileIntW(secGeneral, L"SingleInstance", 1, m_iniPath.c_str()) != 0;
+    autoCheckUpdates = GetPrivateProfileIntW(secGeneral, L"AutoCheckUpdates", 1, m_iniPath.c_str()) != 0;
+    autoCheckIntervalHours = GetPrivateProfileIntW(secGeneral, L"AutoCheckIntervalHours", 24, m_iniPath.c_str());
+    if (autoCheckIntervalHours < 1) autoCheckIntervalHours = 24;
+    {
+        wchar_t tsBuf[64] = { 0 };
+        GetPrivateProfileStringW(secGeneral, L"LastUpdateCheckTime", L"0", tsBuf, 64, m_iniPath.c_str());
+        lastUpdateCheckTime = _wcstoi64(tsBuf, nullptr, 10);
+    }
+    {
+        wchar_t skipBuf[64] = { 0 };
+        GetPrivateProfileStringW(secGeneral, L"SkippedUpdateVersion", L"", skipBuf, 64, m_iniPath.c_str());
+        skippedUpdateVersion = skipBuf;
+    }
     zebraStriping = GetPrivateProfileIntW(secGeneral, L"ZebraStriping", 0, m_iniPath.c_str()) != 0;
     showGridLines = GetPrivateProfileIntW(secGeneral, L"ShowGridLines", 0, m_iniPath.c_str()) != 0;
     auto loadAction = [&](const wchar_t* prefix, TargetActionConfig& tac) {
@@ -472,6 +485,10 @@ void Config::Save() {
     out << L"CalcFolderSize=" << (calcFolderSize ? 1 : 0) << L"\r\n";
     out << L"GesturesEnabled=" << (gesturesEnabled ? 1 : 0) << L"\r\n";
     out << L"SingleInstance=" << (singleInstance ? 1 : 0) << L"\r\n";
+    out << L"AutoCheckUpdates=" << (autoCheckUpdates ? 1 : 0) << L"\r\n";
+    out << L"AutoCheckIntervalHours=" << autoCheckIntervalHours << L"\r\n";
+    out << L"LastUpdateCheckTime=" << lastUpdateCheckTime << L"\r\n";
+    out << L"SkippedUpdateVersion=" << skippedUpdateVersion << L"\r\n";
     out << L"ZebraStriping=" << (zebraStriping ? 1 : 0) << L"\r\n";
     out << L"ShowGridLines=" << (showGridLines ? 1 : 0) << L"\r\n";
     out << L"LockToolbars=" << (lockToolbars ? 1 : 0) << L"\r\n";

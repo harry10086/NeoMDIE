@@ -191,6 +191,25 @@ namespace Util {
             return L"\\\\wsl.localhost";
         }
         std::wstring p = path;
+        while (!p.empty() && (p.front() == L' ' || p.front() == L'\t')) p.erase(p.begin());
+        while (!p.empty() && (p.back() == L' ' || p.back() == L'\t')) p.pop_back();
+        if (p.size() >= 2 && p.front() == L'"' && p.back() == L'"') {
+            p = p.substr(1, p.size() - 2);
+        }
+        size_t firstPct = p.find(L'%');
+        if (firstPct != std::wstring::npos && p.find(L'%', firstPct + 1) != std::wstring::npos) {
+            DWORD reqLen = ExpandEnvironmentStringsW(p.c_str(), nullptr, 0);
+            if (reqLen > 0 && reqLen < 32768) {
+                std::wstring expanded(reqLen, L'\0');
+                DWORD written = ExpandEnvironmentStringsW(p.c_str(), &expanded[0], reqLen);
+                if (written > 0 && written <= reqLen) {
+                    if (!expanded.empty() && expanded.back() == L'\0') {
+                        expanded.pop_back();
+                    }
+                    p = expanded;
+                }
+            }
+        }
         std::replace(p.begin(), p.end(), L'/', L'\\');
 
         if (_wcsicmp(p.c_str(), L"Linux") == 0 || _wcsicmp(p.c_str(), L"\\Linux") == 0 ||

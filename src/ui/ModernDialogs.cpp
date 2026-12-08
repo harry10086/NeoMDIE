@@ -10,12 +10,13 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <ctime>
 
 #pragma comment(lib, "wininet.lib")
 
 namespace ModernDialogs {
 
-static const wchar_t* CURRENT_VERSION = L"v1.1.7";
+static const wchar_t* CURRENT_VERSION = L"v1.1.8";
 static const wchar_t* REPO_URL = L"https://github.com/harry10086/NeoMDIE";
 static const wchar_t* RELEASES_URL = L"https://github.com/harry10086/NeoMDIE/releases";
 static const wchar_t* AUTHOR_URL = L"https://mianao.info";
@@ -199,7 +200,7 @@ static LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         Theme::DrawSmoothRoundRect(memDC, rcPill, Theme::Get().Scale(11, hwnd), pillBg, Theme::Get().ClrAccent(), 1.0f);
         SelectObject(memDC, hBoldFont);
         SetTextColor(memDC, Theme::Get().ClrAccent());
-        DrawTextW(memDC, L"v1.1.7 (x64)", -1, &rcPill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(memDC, L"v1.1.8 (x64)", -1, &rcPill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // Subtitle
         SelectObject(memDC, hUiFont);
@@ -351,6 +352,7 @@ struct UpdateCheckResult {
 
 struct UpdateDialogState {
     HWND hwndParent = nullptr;
+    bool isAutoPrompt = false;
     UpdateCheckStatus status = UpdateCheckStatus::Checking;
     std::wstring tagName;
     std::wstring htmlUrl = RELEASES_URL;
@@ -359,7 +361,151 @@ struct UpdateDialogState {
 
     HWND hBtnPrimary = nullptr;
     HWND hBtnSecondary = nullptr;
+    HWND hBtnSkip = nullptr;
 };
+
+static bool ParseSemVer(const std::wstring& tag, int& maj, int& min, int& pat) {
+    maj = min = pat = 0;
+    if (tag.empty()) return false;
+    size_t i = 0;
+    while (i < tag.size() && (tag[i] == L'v' || tag[i] == L'V' || tag[i] == L' ')) ++i;
+    int parts[3] = { 0, 0, 0 };
+    int p = 0;
+    bool anyDigit = false;
+    for (; i < tag.size() && p < 3; ++i) {
+        wchar_t ch = tag[i];
+        if (ch >= L'0' && ch <= L'9') {
+            parts[p] = parts[p] * 10 + (ch - L'0');
+            anyDigit = true;
+        } else if (ch == L'.') {
+            ++p;
+        } else {
+            break;
+        }
+    }
+    maj = parts[0];
+    min = parts[1];
+    pat = parts[2];
+    return anyDigit;
+}
+
+static bool IsRemoteVersionNewer(const std::wstring& remoteTag, const std::wstring& currentTag) {
+    int rMaj = 0, rMin = 0, rPat = 0;
+    int cMaj = 0, cMin = 0, cPat = 0;
+    if (!ParseSemVer(remoteTag, rMaj, rMin, rPat) || !ParseSemVer(currentTag, cMaj, cMin, cPat)) {
+        return !remoteTag.empty() && remoteTag != currentTag;
+    }
+    if (rMaj != cMaj) return rMaj > cMaj;
+    if (rMin != cMin) return rMin > cMin;
+    return rPat > cPat;
+}
+
+static bool QueryLatestReleaseViaRedirect(HINTERNET hInternet, std::wstring& outTag, std::wstring& outUrl) {
+    DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE;
+    HINTERNET hUrl = InternetOpenUrlW(hInternet,
+        L"https://github.com/harry10086/NeoMDIE/releases/latest",
+        L"User-Agent: NeoMDIE-UpdateChecker\r\n",
+        (DWORD)-1, flags, 0);
+    if (!hUrl) return false;
+
+    wchar_t finalUrl[1024] = { 0 };
+    DWORD urlLen = sizeof(finalUrl);
+    bool ok = false;
+    if (InternetQueryOptionW(hUrl, INTERNET_OPTION_URL, finalUrl, &urlLen) && finalUrl[0] != L'\0') {
+        std::wstring urlStr(finalUrl);
+        const std::wstring marker = L"/releases/tag/";
+        size_t pos = urlStr.find(marker);
+        if (pos != std::wstring::npos) {
+            size_t start = pos + marker.size();
+            size_t end = urlStr.find_first_of(L"?#/", start);
+            std::wstring tag = (end == std::wstring::npos) ? urlStr.substr(start) : urlStr.substr(start, end - start);
+            if (!tag.empty()) {
+                outTag = tag;
+                outUrl = urlStr;
+                ok = true;
+            }
+        }
+    }
+    InternetCloseHandle(hUrl);
+    return ok;
+}
+
+static UpdateCheckResult QueryLatestReleaseFromGitHub(const std::wstring& errInit, const std::wstring& errConnect) {
+    UpdateCheckResult res;
+    HINTERNET hInternet = InternetOpenW(L"NeoMDIE-UpdateChecker", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (!hInternet) {
+        res.status = UpdateCheckStatus::Error;
+        res.errorMsg = errInit;
+        return res;
+    }
+    DWORD timeoutMs = 8000;
+    InternetSetOptionW(hInternet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+    InternetSetOptionW(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+
+    DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE;
+    HINTERNET hUrl = InternetOpenUrlW(hInternet,
+        L"https://api.github.com/repos/harry10086/NeoMDIE/releases/latest",
+        L"User-Agent: NeoMDIE-UpdateChecker\r\nAccept: application/vnd.github.v3+json\r\n",
+        (DWORD)-1, flags, 0);
+    if (hUrl) {
+        DWORD statusCode = 0;
+        DWORD statusLen = sizeof(statusCode);
+        HttpQueryInfoW(hUrl, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &statusCode, &statusLen, nullptr);
+        if (statusCode == 200) {
+            std::string json;
+            char buffer[2048];
+            DWORD bytesRead = 0;
+            while (InternetReadFile(hUrl, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
+                buffer[bytesRead] = '\0';
+                json.append(buffer, bytesRead);
+            }
+
+            std::string tagName;
+            size_t tagPos = json.find("\"tag_name\":");
+            if (tagPos != std::string::npos) {
+                size_t start = json.find("\"", tagPos + 11);
+                if (start != std::string::npos) {
+                    size_t end = json.find("\"", start + 1);
+                    if (end != std::string::npos) {
+                        tagName = json.substr(start + 1, end - start - 1);
+                    }
+                }
+            }
+
+            std::string htmlUrl = "https://github.com/harry10086/NeoMDIE/releases";
+            size_t urlPos = json.find("\"html_url\":");
+            if (urlPos != std::string::npos) {
+                size_t start = json.find("\"", urlPos + 11);
+                if (start != std::string::npos) {
+                    size_t end = json.find("\"", start + 1);
+                    if (end != std::string::npos) {
+                        htmlUrl = json.substr(start + 1, end - start - 1);
+                    }
+                }
+            }
+
+            res.tagName = Util::Utf8ToWide(tagName);
+            res.htmlUrl = Util::Utf8ToWide(htmlUrl);
+        }
+        InternetCloseHandle(hUrl);
+    }
+
+    // Fallback: if GitHub API is rate-limited (403/429) or failed, resolve via github.com/releases/latest redirect
+    if (res.tagName.empty()) {
+        QueryLatestReleaseViaRedirect(hInternet, res.tagName, res.htmlUrl);
+    }
+    InternetCloseHandle(hInternet);
+
+    if (res.tagName.empty()) {
+        res.status = UpdateCheckStatus::Error;
+        res.errorMsg = errConnect;
+    } else if (IsRemoteVersionNewer(res.tagName, CURRENT_VERSION)) {
+        res.status = UpdateCheckStatus::UpdateAvailable;
+    } else {
+        res.status = UpdateCheckStatus::UpToDate;
+    }
+    return res;
+}
 
 static void StartAsyncUpdateCheck(HWND hwndDlg, std::shared_ptr<std::atomic<bool>> alive) {
     std::wstring errInit = I18n::Get().Pick(
@@ -373,66 +519,7 @@ static void StartAsyncUpdateCheck(HWND hwndDlg, std::shared_ptr<std::atomic<bool
         L"Unable to connect to GitHub. Retry or open Releases.",
         L"GitHub サーバーに接続できません。後でもう一度お試しください。");
     std::thread([hwndDlg, alive, errInit, errConnect]() {
-        auto* pRes = new UpdateCheckResult();
-        HINTERNET hInternet = InternetOpenW(L"NeoMDIE-UpdateChecker", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-        if (!hInternet) {
-            pRes->status = UpdateCheckStatus::Error;
-            pRes->errorMsg = errInit;
-        } else {
-            DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE;
-            HINTERNET hUrl = InternetOpenUrlW(hInternet,
-                L"https://api.github.com/repos/harry10086/NeoMDIE/releases/latest",
-                L"User-Agent: NeoMDIE-UpdateChecker\r\nAccept: application/vnd.github.v3+json\r\n",
-                (DWORD)-1, flags, 0);
-            if (!hUrl) {
-                InternetCloseHandle(hInternet);
-                pRes->status = UpdateCheckStatus::Error;
-                pRes->errorMsg = errConnect;
-            } else {
-                std::string json;
-                char buffer[2048];
-                DWORD bytesRead = 0;
-                while (InternetReadFile(hUrl, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
-                    buffer[bytesRead] = '\0';
-                    json.append(buffer, bytesRead);
-                }
-                InternetCloseHandle(hUrl);
-                InternetCloseHandle(hInternet);
-
-                std::string tagName;
-                size_t tagPos = json.find("\"tag_name\":");
-                if (tagPos != std::string::npos) {
-                    size_t start = json.find("\"", tagPos + 11);
-                    if (start != std::string::npos) {
-                        size_t end = json.find("\"", start + 1);
-                        if (end != std::string::npos) {
-                            tagName = json.substr(start + 1, end - start - 1);
-                        }
-                    }
-                }
-
-                std::string htmlUrl = "https://github.com/harry10086/NeoMDIE/releases";
-                size_t urlPos = json.find("\"html_url\":");
-                if (urlPos != std::string::npos) {
-                    size_t start = json.find("\"", urlPos + 11);
-                    if (start != std::string::npos) {
-                        size_t end = json.find("\"", start + 1);
-                        if (end != std::string::npos) {
-                            htmlUrl = json.substr(start + 1, end - start - 1);
-                        }
-                    }
-                }
-
-                pRes->tagName = Util::Utf8ToWide(tagName);
-                pRes->htmlUrl = Util::Utf8ToWide(htmlUrl);
-                if (!pRes->tagName.empty() && pRes->tagName != CURRENT_VERSION) {
-                    pRes->status = UpdateCheckStatus::UpdateAvailable;
-                } else {
-                    pRes->status = UpdateCheckStatus::UpToDate;
-                }
-            }
-        }
-
+        auto* pRes = new UpdateCheckResult(QueryLatestReleaseFromGitHub(errInit, errConnect));
         if (alive->load() && IsWindow(hwndDlg)) {
             PostMessageW(hwndDlg, WM_UPDATE_CHECK_DONE, 0, (LPARAM)pRes);
         } else {
@@ -450,7 +537,11 @@ static void LayoutUpdateButtons(HWND hwnd, UpdateDialogState* st) {
     int pad = Theme::Get().Scale(22, hwnd);
     int btnH = Theme::Get().Scale(32, hwnd);
     int btnY = rcClient.bottom - pad - btnH;
-    int gap = Theme::Get().Scale(12, hwnd);
+    int gap = Theme::Get().Scale(10, hwnd);
+
+    if (st->hBtnSkip) {
+        ShowWindow(st->hBtnSkip, SW_HIDE);
+    }
 
     if (st->status == UpdateCheckStatus::Checking) {
         ShowWindow(st->hBtnSecondary, SW_HIDE);
@@ -462,11 +553,28 @@ static void LayoutUpdateButtons(HWND hwnd, UpdateDialogState* st) {
         SetWindowTextW(st->hBtnSecondary, i18n.Pick(L"访问 Releases", L"前往 Releases", L"Open Releases", L"Releases を開く"));
         MoveWindow(st->hBtnSecondary, (cw - btnW) / 2, btnY, btnW, btnH, TRUE);
     } else if (st->status == UpdateCheckStatus::UpdateAvailable) {
-        ShowWindow(st->hBtnSecondary, SW_HIDE);
-        ShowWindow(st->hBtnPrimary, SW_SHOW);
-        int btnW = Theme::Get().Scale(136, hwnd);
-        SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"前往下载", L"前往下載", L"Download", L"ダウンロード"));
-        MoveWindow(st->hBtnPrimary, (cw - btnW) / 2, btnY, btnW, btnH, TRUE);
+        if (st->isAutoPrompt && st->hBtnSkip) {
+            ShowWindow(st->hBtnSkip, SW_SHOW);
+            ShowWindow(st->hBtnSecondary, SW_SHOW);
+            ShowWindow(st->hBtnPrimary, SW_SHOW);
+            int wSkip = Theme::Get().Scale(116, hwnd);
+            int wLater = Theme::Get().Scale(102, hwnd);
+            int wDown = Theme::Get().Scale(112, hwnd);
+            int totalW = wSkip + gap + wLater + gap + wDown;
+            int startX = (cw - totalW) / 2;
+            SetWindowTextW(st->hBtnSkip, i18n.Pick(L"跳过此版本", L"略過此版本", L"Skip Version", L"スキップ"));
+            SetWindowTextW(st->hBtnSecondary, i18n.Pick(L"稍后提醒", L"稍後提醒", L"Remind Later", L"後で通知"));
+            SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"前往下载", L"前往下載", L"Download", L"ダウンロード"));
+            MoveWindow(st->hBtnSkip, startX, btnY, wSkip, btnH, TRUE);
+            MoveWindow(st->hBtnSecondary, startX + wSkip + gap, btnY, wLater, btnH, TRUE);
+            MoveWindow(st->hBtnPrimary, startX + wSkip + gap + wLater + gap, btnY, wDown, btnH, TRUE);
+        } else {
+            ShowWindow(st->hBtnSecondary, SW_HIDE);
+            ShowWindow(st->hBtnPrimary, SW_SHOW);
+            int btnW = Theme::Get().Scale(136, hwnd);
+            SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"前往下载", L"前往下載", L"Download", L"ダウンロード"));
+            MoveWindow(st->hBtnPrimary, (cw - btnW) / 2, btnY, btnW, btnH, TRUE);
+        }
     } else { // Error: centered pair [Retry] [Open Releases]
         ShowWindow(st->hBtnSecondary, SW_SHOW);
         ShowWindow(st->hBtnPrimary, SW_SHOW);
@@ -490,10 +598,13 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
 
         Theme::Get().ApplyToWindow(hwnd);
+        st->hBtnSkip = CreateModernButton(hwnd, 2002, L"", 0, 0, 0, 0);
         st->hBtnSecondary = CreateModernButton(hwnd, 2001, L"", 0, 0, 0, 0);
         st->hBtnPrimary = CreateModernButton(hwnd, IDOK, L"", 0, 0, 0, 0);
         LayoutUpdateButtons(hwnd, st);
-        StartAsyncUpdateCheck(hwnd, st->alive);
+        if (!st->isAutoPrompt) {
+            StartAsyncUpdateCheck(hwnd, st->alive);
+        }
         return 0;
     }
     case WM_SIZE: {
@@ -676,7 +787,17 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 StartAsyncUpdateCheck(hwnd, st->alive);
             } else if (st->status == UpdateCheckStatus::UpToDate) { // Open Releases
                 ShellExecuteW(nullptr, L"open", RELEASES_URL, nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (st->status == UpdateCheckStatus::UpdateAvailable && st->isAutoPrompt) { // Remind later
+                DestroyWindow(hwnd);
             }
+            return 0;
+        }
+        if (id == 2002 && st) { // Skip this version
+            if (!st->tagName.empty()) {
+                Config::Get().skippedUpdateVersion = st->tagName;
+                Config::Get().Save();
+            }
+            DestroyWindow(hwnd);
             return 0;
         }
         break;
@@ -700,7 +821,7 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ShowCheckUpdates(HWND hwndParent) {
+static void RunUpdateDialogModal(HWND hwndParent, UpdateDialogState& st, const wchar_t* title) {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc = { sizeof(wc) };
     if (!GetClassInfoExW(hInst, UPDATE_CLASS, &wc)) {
@@ -712,16 +833,12 @@ void ShowCheckUpdates(HWND hwndParent) {
         RegisterClassExW(&wc);
     }
 
-    UpdateDialogState st;
-    st.hwndParent = hwndParent;
-
-    int clientW = Theme::Get().Scale(432, hwndParent);
+    int clientW = Theme::Get().Scale(st.isAutoPrompt ? 456 : 432, hwndParent);
     // 22 top + 44 header + 16 gap + 76 card + 18 gap + 32 btn + 22 bottom = 230
     int clientH = Theme::Get().Scale(230, hwndParent);
 
     HWND hwndDlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, UPDATE_CLASS,
-        I18n::Get().Pick(L"检查更新", L"檢查更新", L"Check for Updates", L"アップデートの確認"),
+        WS_EX_DLGMODALFRAME, UPDATE_CLASS, title,
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
         0, 0, 100, 100, hwndParent, nullptr, hInst, &st);
     if (!hwndDlg) return;
@@ -742,6 +859,59 @@ void ShowCheckUpdates(HWND hwndParent) {
 
     EnableWindow(hwndParent, TRUE);
     SetForegroundWindow(hwndParent);
+}
+
+void ShowCheckUpdates(HWND hwndParent) {
+    UpdateDialogState st;
+    st.hwndParent = hwndParent;
+    st.isAutoPrompt = false;
+    RunUpdateDialogModal(hwndParent, st,
+        I18n::Get().Pick(L"检查更新", L"檢查更新", L"Check for Updates", L"アップデートの確認"));
+}
+
+void StartAutoUpdateCheck(HWND hwndNotify, UINT msgNotify) {
+    auto& cfg = Config::Get();
+    if (!cfg.autoCheckUpdates || !hwndNotify) return;
+
+    int64_t nowTs = (int64_t)std::time(nullptr);
+    int64_t cooldownSec = (int64_t)std::max<int>(1, cfg.autoCheckIntervalHours) * 3600;
+    if (cfg.lastUpdateCheckTime > 0 && (nowTs - cfg.lastUpdateCheckTime) < cooldownSec) {
+        return;
+    }
+
+    std::wstring skippedVer = cfg.skippedUpdateVersion;
+    std::wstring iniPath = cfg.GetIniPath();
+    std::thread([hwndNotify, msgNotify, skippedVer, iniPath]() {
+        Sleep(2000);
+        if (!IsWindow(hwndNotify)) return;
+        UpdateCheckResult res = QueryLatestReleaseFromGitHub(L"", L"");
+        if (res.status == UpdateCheckStatus::UpToDate || res.status == UpdateCheckStatus::UpdateAvailable) {
+            int64_t checkedAt = (int64_t)std::time(nullptr);
+            Config::Get().lastUpdateCheckTime = checkedAt;
+            std::wstring tsStr = std::to_wstring(checkedAt);
+            WritePrivateProfileStringW(L"General", L"LastUpdateCheckTime", tsStr.c_str(), iniPath.c_str());
+        }
+        if (res.status == UpdateCheckStatus::UpdateAvailable &&
+            !res.tagName.empty() &&
+            res.tagName != skippedVer &&
+            IsWindow(hwndNotify)) {
+            auto* pNotif = new AutoUpdateNotification{ res.tagName, res.htmlUrl };
+            if (!PostMessageW(hwndNotify, msgNotify, 0, (LPARAM)pNotif)) {
+                delete pNotif;
+            }
+        }
+    }).detach();
+}
+
+void ShowAutoUpdatePrompt(HWND hwndParent, const std::wstring& tagName, const std::wstring& htmlUrl) {
+    UpdateDialogState st;
+    st.hwndParent = hwndParent;
+    st.isAutoPrompt = true;
+    st.status = UpdateCheckStatus::UpdateAvailable;
+    st.tagName = tagName;
+    st.htmlUrl = htmlUrl.empty() ? RELEASES_URL : htmlUrl;
+    RunUpdateDialogModal(hwndParent, st,
+        I18n::Get().Pick(L"发现新版本", L"發現新版本", L"Update Available", L"新しいバージョン"));
 }
 
 } // namespace ModernDialogs

@@ -148,6 +148,10 @@ public:
     bool showGridLines = false;
     bool singleInstance = true;
     bool gesturesEnabled = true;
+    bool autoCheckUpdates = true;
+    int autoCheckIntervalHours = 24;
+    int64_t lastUpdateCheckTime = 0;
+    std::wstring skippedUpdateVersion;
 
     // Per-folder settings and global fallback column widths
     std::unordered_map<int, int> columnWidths;

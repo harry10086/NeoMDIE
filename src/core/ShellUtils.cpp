@@ -787,9 +787,12 @@ std::wstring GetItemTypeName(const std::wstring& path, DWORD attr) {
     std::wstring ext = pExt ? pExt : L"";
     std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
 
-    auto it = s_extTypeCache.find(ext);
-    if (it != s_extTypeCache.end()) {
-        return it->second;
+    {
+        std::lock_guard<std::mutex> lock(s_iconCacheMutex);
+        auto it = s_extTypeCache.find(ext);
+        if (it != s_extTypeCache.end()) {
+            return it->second;
+        }
     }
 
     SHFILEINFOW sfi = { 0 };
@@ -797,6 +800,7 @@ std::wstring GetItemTypeName(const std::wstring& path, DWORD attr) {
                    &sfi, sizeof(sfi), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
     std::wstring typeName = sfi.szTypeName;
     if (!ext.empty() && !typeName.empty()) {
+        std::lock_guard<std::mutex> lock(s_iconCacheMutex);
         s_extTypeCache[ext] = typeName;
     }
     return typeName;
@@ -907,6 +911,24 @@ HBITMAP GetThumbnail(const std::wstring& path, int size) {
 void ClearDriveIconCache() {
     std::lock_guard<std::mutex> lock(s_iconCacheMutex);
     s_driveIconCache.clear();
+}
+
+void ClearFileIconCache() {
+    {
+        std::lock_guard<std::mutex> lock(s_iconCacheMutex);
+        s_extIconCache.clear();
+        s_customPathIconCache.clear();
+        s_extTypeCache.clear();
+        s_driveIconCache.clear();
+    }
+    using fnFileIconInit = BOOL(WINAPI*)(BOOL);
+    HMODULE hShell32 = GetModuleHandleW(L"shell32.dll");
+    if (hShell32) {
+        auto pfn = (fnFileIconInit)GetProcAddress(hShell32, MAKEINTRESOURCEA(660));
+        if (pfn) {
+            pfn(TRUE);
+        }
+    }
 }
 
 void EnumerateVirtualDevices(std::vector<NeoShellItem>& outDevices) {
@@ -3946,7 +3968,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.1.7";
+        const std::wstring currentVer = L"v1.1.8";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

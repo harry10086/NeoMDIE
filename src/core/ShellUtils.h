@@ -115,6 +115,7 @@ namespace ShellUtils {
     void EnumerateDrives(std::vector<NeoShellItem>& outDrives, bool includeVirtualDevices = true);
     void EnumerateVirtualDevices(std::vector<NeoShellItem>& outDevices);
     void ClearDriveIconCache();
+    void ClearFileIconCache();
 
     bool OpenItem(HWND hwnd, const std::wstring& path);
     bool ShowItemProperties(HWND hwnd, const std::wstring& path);

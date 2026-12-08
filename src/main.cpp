@@ -57,6 +57,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
         while (!rawArg.empty() && (rawArg.front() == L' ' || rawArg.front() == L'"')) rawArg.erase(rawArg.begin());
         while (!rawArg.empty() && (rawArg.back() == L' ' || rawArg.back() == L'"')) rawArg.pop_back();
+        if (!rawArg.empty() && rawArg.find(L'%') != std::wstring::npos) {
+            rawArg = Util::NormalizePath(rawArg);
+        }
 
         if (PathFileExistsW(rawArg.c_str()) && !PathIsDirectoryW(rawArg.c_str())) {
             wchar_t dir[MAX_PATH];

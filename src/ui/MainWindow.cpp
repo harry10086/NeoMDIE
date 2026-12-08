@@ -12,6 +12,8 @@ static const wchar_t* MAINWINDOW_CLASS = L"NeoMDIE_MainWindow";
 static std::unordered_map<HWND, bool> s_btnHoverMap;
 
 #define WM_TRAY_NOTIFY (WM_USER + 201)
+#define WM_AUTO_UPDATE_FOUND (WM_APP + 30)
+#define WM_SHELL_ASSOC_CHANGED (WM_APP + 31)
 
 // Undocumented User32 / UxTheme messages and structures for native menu bar dark mode
 #define WM_UAHDRAWMENU         0x0091
@@ -298,8 +300,15 @@ HWND MainWindow::Create(HINSTANCE hInstance, int nCmdShow, const std::wstring& i
         ShowWindow(m_hwnd, nCmdShow);
     }
     UpdateWindow(m_hwnd);
-
-
+    SHChangeNotifyEntry shEntry = { nullptr, FALSE };
+    m_shNotifyId = SHChangeNotifyRegister(
+        m_hwnd,
+        SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+        SHCNE_ASSOCCHANGED,
+        WM_SHELL_ASSOC_CHANGED,
+        1,
+        &shEntry);
+    ModernDialogs::StartAutoUpdateCheck(m_hwnd, WM_AUTO_UPDATE_FOUND);
 
     return m_hwnd;
 }
@@ -2549,6 +2558,7 @@ void MainWindow::OnCommand(UINT cmdId) {
     case IDC_BTN_REFRESH:
     case ID_VIEW_REFRESH: {
         HCURSOR hOldCur = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        ShellUtils::ClearFileIconCache();
         std::wstring curFilter = m_filterBar.GetText();
         for (int i = 0; i < m_multiPane.GetPaneCount(); ++i) {
             FileListView& pane = m_multiPane.GetPane(i);
@@ -3411,7 +3421,20 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
             return 0;
         }
+        if (wParam == 902) {
+            KillTimer(hwnd, 902);
+            ShellUtils::ClearFileIconCache();
+            for (int i = 0; i < m_multiPane.GetPaneCount(); ++i) {
+                m_multiPane.GetPane(i).Refresh();
+            }
+            InvalidateRect(m_tabBar.GetHwnd(), nullptr, FALSE);
+            return 0;
+        }
         break;
+    }
+    case WM_SHELL_ASSOC_CHANGED: {
+        SetTimer(hwnd, 902, 300, nullptr);
+        return 0;
     }
     case WM_COPYDATA: {
         PCOPYDATASTRUCT pcds = (PCOPYDATASTRUCT)lParam;
@@ -3858,6 +3881,19 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
     }
 
+    case WM_AUTO_UPDATE_FOUND: {
+        auto* pNotif = (ModernDialogs::AutoUpdateNotification*)lParam;
+        if (pNotif) {
+            std::wstring tag = pNotif->tagName;
+            std::wstring url = pNotif->htmlUrl;
+            delete pNotif;
+            if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                ModernDialogs::ShowAutoUpdatePrompt(hwnd, tag, url);
+            }
+        }
+        return 0;
+    }
+
     case WM_COMMAND:
         OnCommand(LOWORD(wParam));
         return 0;
@@ -4025,6 +4061,10 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     case WM_DESTROY:
+        if (m_shNotifyId != 0) {
+            SHChangeNotifyDeregister(m_shNotifyId);
+            m_shNotifyId = 0;
+        }
         RemoveClipboardFormatListener(m_hwnd);
         PostQuitMessage(0);
         return 0;

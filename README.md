@@ -4,7 +4,7 @@
   <img src="NeoMDIE.svg" width="128" height="128" alt="NeoMDIE Logo" />
 </p>
 
-> **复活二十年未更新的经典 MDIE（Multi-Document Interface Explorer），面向 Windows 10 与 Windows 11 进行现代化重塑。**
+> **复活二十年未更新的经典多标签资源管理器: MDIE（Multi-Document Interface Explorer），面向 Windows 10 与 Windows 11 进行现代化重塑。**
 > 
 > 原版 MDIE 参考：https://cres.s28.xrea.com/soft/mdie.html
 ![2pane](https://github.mianao.info/https://raw.githubusercontent.com/harry10086/picx-images-hosting/master/NeoMDIE/2pane.webp)

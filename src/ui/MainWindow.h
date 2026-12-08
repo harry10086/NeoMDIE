@@ -139,6 +139,7 @@ private:
     std::wstring m_pendingTreePath;
 
     std::vector<std::wstring> m_historyPaths;
+    ULONG m_shNotifyId = 0;
 
     static const UINT IDC_BTN_BACK = 2001;
     static const UINT IDC_BTN_FORWARD = 2002;

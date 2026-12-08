@@ -306,8 +306,8 @@ void BreadcrumbBar::SwitchToEditMode() {
 }
 
 void BreadcrumbBar::CommitEdit() {
-    wchar_t buf[MAX_PATH];
-    GetWindowTextW(m_hwndEdit, buf, MAX_PATH);
+    wchar_t buf[1024] = { 0 };
+    GetWindowTextW(m_hwndEdit, buf, 1024);
     m_editMode = false;
     ShowWindow(m_hwndEdit, SW_HIDE);
 

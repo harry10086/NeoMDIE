@@ -81,6 +81,7 @@ static HWND s_hChkMinToTray = nullptr;
 static HWND s_hChkCloseToTray = nullptr;
 static HWND s_hChkSingleInstance = nullptr;
 static HWND s_hChkReplaceExplorer = nullptr;
+static HWND s_hChkAutoCheckUpdates = nullptr;
 
 // Page 1: Window Actions (Target + 5 action triggers)
 static HWND s_hActionTargetCombo = nullptr;
@@ -776,6 +777,10 @@ void SettingsDialog::CreateControls(HWND hwnd) {
 
   s_hChkReplaceExplorer = createChk(0, i18n.Pick(L"替代系统资源管理器作为默认文件管理器", L"取代系統檔案總管作為預設檔案管理員", L"Replace Windows Explorer as default file manager", L"エクスプローラーの代わりに既定のファイラーにする"),
                                    y0, 305, ShellUtils::IsExplorerReplaced());
+  y0 += lineH + spacing;
+
+  s_hChkAutoCheckUpdates = createChk(0, i18n.Pick(L"启动时自动检查新版本并弹出提醒", L"啟動時自動檢查新版本並彈出提醒", L"Automatically check for updates on startup", L"起動時に新しいバージョンを自動確認して通知する"),
+                                     y0, 307, cfg.autoCheckUpdates);
 
   // ----------------------------------------------------
   // Page 1: 窗口动作设置 (Window Actions - Pure Labels)
@@ -1361,6 +1366,7 @@ void SettingsDialog::SaveSettings(HWND hwnd) {
 
   bool replaceExp = (SendMessageW(s_hChkReplaceExplorer, BM_GETCHECK, 0, 0) == BST_CHECKED);
   ShellUtils::SetExplorerReplaced(replaceExp);
+  cfg.autoCheckUpdates = (SendMessageW(s_hChkAutoCheckUpdates, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
   // Page 1: Window Actions
   SaveActionCombosForCurrentTarget();

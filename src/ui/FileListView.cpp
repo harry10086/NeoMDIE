@@ -970,6 +970,8 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
     ClearThumbnails();
     m_currentPath = normalized;
     m_hoverItem = -1;
+    m_typeSearchBuf.clear();
+    m_typeSearchLastTick = 0;
 
     if (pRestoreState) {
         m_pendingRestoreState = *pRestoreState;
@@ -2136,6 +2138,78 @@ void FileListView::StartRename() {
 void FileListView::QueueSelectAndRename(const std::wstring& path) {
     m_pendingSelectPath = path;
     m_pendingRenameAfterSelect = !path.empty();
+}
+
+void FileListView::HandleTypeSearchString(const std::wstring& input) {
+    if (input.empty() || !m_hwnd || m_filteredIndices.empty()) return;
+
+    ULONGLONG now = GetTickCount64();
+    if (now - m_typeSearchLastTick > 1000) {
+        m_typeSearchBuf.clear();
+    }
+    m_typeSearchLastTick = now;
+
+    int count = (int)m_filteredIndices.size();
+    int curFocus = ListView_GetNextItem(m_hwnd, -1, LVNI_FOCUSED);
+    if (curFocus < 0) curFocus = ListView_GetNextItem(m_hwnd, -1, LVNI_SELECTED);
+
+    bool cycleSameSingleChar = (input.size() == 1 && m_typeSearchBuf.size() == 1 &&
+                                towlower(m_typeSearchBuf[0]) == towlower(input[0]));
+    int startRow = 0;
+    if (cycleSameSingleChar) {
+        startRow = (curFocus >= 0) ? ((curFocus + 1) % count) : 0;
+    } else if (m_typeSearchBuf.empty()) {
+        m_typeSearchBuf = input;
+        // If current focused item already starts with this query, jump to next match (like Explorer)
+        if (curFocus >= 0 && curFocus < count) {
+            int curIdx = m_filteredIndices[curFocus];
+            if (curIdx >= 0 && curIdx < (int)m_allItems.size() &&
+                _wcsnicmp(m_allItems[curIdx].name.c_str(), m_typeSearchBuf.c_str(), m_typeSearchBuf.size()) == 0) {
+                startRow = (curFocus + 1) % count;
+            } else {
+                startRow = curFocus;
+            }
+        }
+    } else {
+        m_typeSearchBuf += input;
+        startRow = (curFocus >= 0) ? curFocus : 0;
+    }
+
+    auto findMatch = [&](const std::wstring& query, int start) -> int {
+        size_t qLen = query.size();
+        for (int i = start; i < count; ++i) {
+            int idx = m_filteredIndices[i];
+            if (idx >= 0 && idx < (int)m_allItems.size() &&
+                _wcsnicmp(m_allItems[idx].name.c_str(), query.c_str(), qLen) == 0) {
+                return i;
+            }
+        }
+        for (int i = 0; i < start; ++i) {
+            int idx = m_filteredIndices[i];
+            if (idx >= 0 && idx < (int)m_allItems.size() &&
+                _wcsnicmp(m_allItems[idx].name.c_str(), query.c_str(), qLen) == 0) {
+                return i;
+            }
+        }
+        return -1;
+    };
+
+    int matchRow = findMatch(m_typeSearchBuf, startRow);
+    // If multi-char buffer failed, fall back to matching just the newly typed input
+    if (matchRow < 0 && m_typeSearchBuf.size() > input.size()) {
+        m_typeSearchBuf = input;
+        startRow = (curFocus >= 0) ? ((curFocus + 1) % count) : 0;
+        matchRow = findMatch(m_typeSearchBuf, startRow);
+    }
+
+    if (matchRow >= 0) {
+        ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(m_hwnd, matchRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetSelectionMark(m_hwnd, matchRow);
+        ListView_EnsureVisible(m_hwnd, matchRow, FALSE);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        NotifyStatus();
+    }
 }
 
 void FileListView::ScrollToTop() {
@@ -3558,6 +3632,40 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         }
         break;
     }
+    case WM_IME_COMPOSITION: {
+        if (pThis && ListView_GetEditControl(hwnd) == nullptr && (lParam & GCS_RESULTSTR)) {
+            HIMC himc = ImmGetContext(hwnd);
+            if (himc) {
+                LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+                if (bytes > 0) {
+                    std::wstring result(bytes / sizeof(wchar_t), L'\0');
+                    ImmGetCompositionStringW(himc, GCS_RESULTSTR, &result[0], bytes);
+                    while (!result.empty() && result.back() == L'\0') result.pop_back();
+                    if (!result.empty()) {
+                        pThis->HandleTypeSearchString(result);
+                    }
+                }
+                ImmReleaseContext(hwnd, himc);
+                return 0;
+            }
+        }
+        break;
+    }
+    case WM_CHAR: {
+        if (pThis && ListView_GetEditControl(hwnd) == nullptr) {
+            bool ctrl = (GetKeyState(VK_CONTROL) < 0);
+            bool alt = (GetKeyState(VK_MENU) < 0);
+            wchar_t ch = (wchar_t)wParam;
+            if (!ctrl && !alt && ch >= 0x20 && ch != 0x7F) {
+                if (ch == L' ' && pThis->m_typeSearchBuf.empty()) {
+                    break;
+                }
+                pThis->HandleTypeSearchString(std::wstring(1, ch));
+                return 0;
+            }
+        }
+        break;
+    }
     case WM_TIMER: {
         if (wParam == 706) {
             KillTimer(hwnd, 706);
@@ -3838,6 +3946,47 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                     }
                 }
                 return 0;
+            }
+
+            case LVN_ODFINDITEMW: {
+                NMLVFINDITEMW* pFind = (NMLVFINDITEMW*)lParam;
+                if (!pFind || !pFind->lvfi.psz || pFind->lvfi.psz[0] == L'\0') {
+                    return -1;
+                }
+                int count = (int)pThis->m_filteredIndices.size();
+                if (count <= 0) return -1;
+
+                bool isPartial = (pFind->lvfi.flags & LVFI_PARTIAL) != 0;
+                bool isWrap = (pFind->lvfi.flags & LVFI_WRAP) != 0;
+                const wchar_t* query = pFind->lvfi.psz;
+                size_t qLen = wcslen(query);
+
+                int start = pFind->iStart;
+                if (start < 0) start = 0;
+                if (start >= count) {
+                    if (!isWrap) return -1;
+                    start = 0;
+                }
+
+                auto matchRow = [&](int row) -> bool {
+                    int idx = pThis->m_filteredIndices[row];
+                    if (idx < 0 || idx >= (int)pThis->m_allItems.size()) return false;
+                    const std::wstring& name = pThis->m_allItems[idx].name;
+                    if (isPartial) {
+                        return _wcsnicmp(name.c_str(), query, qLen) == 0;
+                    }
+                    return _wcsicmp(name.c_str(), query) == 0;
+                };
+
+                for (int i = start; i < count; ++i) {
+                    if (matchRow(i)) return i;
+                }
+                if (isWrap) {
+                    for (int i = 0; i < start; ++i) {
+                        if (matchRow(i)) return i;
+                    }
+                }
+                return -1;
             }
 
             case LVN_BEGINLABELEDITW: {
