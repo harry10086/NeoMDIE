@@ -6,6 +6,7 @@
 #include "..\core\ShellUtils.h"
 #include "Theme.h"
 #include <commdlg.h>
+#include <gdiplus.h>
 
 #pragma comment(lib, "comdlg32.lib")
 
@@ -562,7 +563,7 @@ void TabBar::EnsureTabVisible(int index) {
   RECT rcClient;
   GetClientRect(m_hwnd, &rcClient);
   int totalWidth = rcClient.right - rcClient.left;
-  int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3, m_hwnd) : 0;
+  int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3 + 40, m_hwnd) : 0;
   int scrollBtnW = Theme::Get().Scale(22, m_hwnd);
   int rightReservedW = capWidth + (m_showScrollButtons
                            ? (scrollBtnW * 2 + Theme::Get().Scale(10, m_hwnd))
@@ -613,7 +614,9 @@ void TabBar::RecalcLayout() {
   int maxTabWidth = Theme::Get().Scale(200, m_hwnd);
   int minTabWidth = Theme::Get().Scale(90, m_hwnd);
 
-  int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3, m_hwnd) : 0;
+  int capBtnAreaW = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3, m_hwnd) : 0;
+  int dragSpacerW = (!Config::Get().showMenuBar) ? Theme::Get().Scale(40, m_hwnd) : 0;
+  int capWidth = capBtnAreaW + dragSpacerW;
   if (!Config::Get().showMenuBar) {
     int capBtnW = Theme::Get().Scale(46, m_hwnd);
     m_rcCloseBtn = {totalWidth - capBtnW, 0, totalWidth, h};
@@ -662,7 +665,7 @@ void TabBar::RecalcLayout() {
     }
 
     m_rcNewTab.left = curX + Theme::Get().Scale(4, m_hwnd);
-    m_rcNewTab.top = Theme::Get().Scale(6, m_hwnd);
+    m_rcNewTab.top = (h - newTabBtnHeight) / 2;
     m_rcNewTab.right = m_rcNewTab.left + newTabBtnWidth;
     m_rcNewTab.bottom = m_rcNewTab.top + newTabBtnHeight;
   } else {
@@ -710,7 +713,7 @@ void TabBar::RecalcLayout() {
     }
 
     m_rcNewTab.left = curX + Theme::Get().Scale(4, m_hwnd);
-    m_rcNewTab.top = Theme::Get().Scale(6, m_hwnd);
+    m_rcNewTab.top = (h - newTabBtnHeight) / 2;
     m_rcNewTab.right = m_rcNewTab.left + newTabBtnWidth;
     m_rcNewTab.bottom = m_rcNewTab.top + newTabBtnHeight;
   }
@@ -736,7 +739,7 @@ void TabBar::Draw(HDC hdc) {
   SetBkMode(hdcMem, TRANSPARENT);
 
   int startX = m_leftOffset + Theme::Get().Scale(4, m_hwnd);
-  int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3, m_hwnd) : 0;
+  int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3 + 40, m_hwnd) : 0;
   int rightReservedW = capWidth + (m_showScrollButtons
                            ? (Theme::Get().Scale(22, m_hwnd) * 2 +
                               Theme::Get().Scale(10, m_hwnd))
@@ -867,29 +870,46 @@ void TabBar::Draw(HDC hdc) {
     }
   }
 
-  // Draw '+' new tab button
+  // Draw '+' new tab button with smooth GDI+ antialiased borderless Fluent rounded rect
   if (m_rcNewTab.right >= 0 && m_rcNewTab.left <= tabVisibleAreaW) {
+    bool isDark = Theme::Get().IsDarkMode();
+    Gdiplus::Graphics g(hdcMem);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+    Gdiplus::Color fillCol;
     if (m_hoverNewTab) {
-      HBRUSH hbrNewTab = CreateSolidBrush(Theme::Get().ClrHover());
-      HPEN hPen = Theme::Get().PenBorder();
-      HGDIOBJ oldBr = SelectObject(hdcMem, hbrNewTab);
-      HGDIOBJ oldP = SelectObject(hdcMem, hPen);
-      int rPlus = Theme::Get().Scale(8, m_hwnd);
-      RoundRect(hdcMem, m_rcNewTab.left, m_rcNewTab.top, m_rcNewTab.right,
-                m_rcNewTab.bottom, rPlus * 2, rPlus * 2);
-      SelectObject(hdcMem, oldP);
-      SelectObject(hdcMem, oldBr);
-      DeleteObject(hbrNewTab);
+      fillCol = isDark ? Gdiplus::Color(48, 255, 255, 255) : Gdiplus::Color(28, 0, 0, 0);
+    } else {
+      fillCol = isDark ? Gdiplus::Color(20, 255, 255, 255) : Gdiplus::Color(12, 0, 0, 0);
     }
-    HFONT hPlusFont = Theme::Get().GetIconFont(12, m_hwnd);
-    HGDIOBJ oldPlusF = SelectObject(hdcMem, hPlusFont);
-    SetTextColor(hdcMem, m_hoverNewTab ? Theme::Get().ClrAccent()
-                                       : Theme::Get().ClrTextPrimary());
-    wchar_t plusGlyph[2] = {0xE710, 0};
-    DrawTextW(hdcMem, plusGlyph, 1, &m_rcNewTab,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdcMem, oldPlusF);
-    DeleteObject(hPlusFont);
+    Gdiplus::SolidBrush br(fillCol);
+    Gdiplus::REAL x = (Gdiplus::REAL)m_rcNewTab.left;
+    Gdiplus::REAL y = (Gdiplus::REAL)m_rcNewTab.top;
+    Gdiplus::REAL bw = (Gdiplus::REAL)(m_rcNewTab.right - m_rcNewTab.left);
+    Gdiplus::REAL bh = (Gdiplus::REAL)(m_rcNewTab.bottom - m_rcNewTab.top);
+    Gdiplus::REAL rad = (Gdiplus::REAL)Theme::Get().Scale(6, m_hwnd);
+    Gdiplus::REAL d = rad * 2.0f;
+
+    Gdiplus::GraphicsPath path;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + bw - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + bw - d, y + bh - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + bh - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+    g.FillPath(&br, &path);
+
+    COLORREF glyphCol = m_hoverNewTab ? Theme::Get().ClrAccent()
+                                      : Theme::Get().ClrTextPrimary();
+    Gdiplus::REAL cx = x + bw * 0.5f;
+    Gdiplus::REAL cy = y + bh * 0.5f;
+    Gdiplus::REAL arm = (Gdiplus::REAL)Theme::Get().Scale(5, m_hwnd);
+    Gdiplus::REAL strokeW = (Gdiplus::REAL)Theme::Get().Scale(12, m_hwnd) / 10.0f;
+    if (strokeW < 1.2f) strokeW = 1.2f;
+    Gdiplus::Pen plusPen(Gdiplus::Color(255, GetRValue(glyphCol), GetGValue(glyphCol), GetBValue(glyphCol)), strokeW);
+    plusPen.SetStartCap(Gdiplus::LineCapRound);
+    plusPen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&plusPen, cx - arm, cy, cx + arm, cy);
+    g.DrawLine(&plusPen, cx, cy - arm, cx, cy + arm);
   }
 
   // Restore clip region
@@ -897,6 +917,14 @@ void TabBar::Draw(HDC hdc) {
 
   // Chrome window caption buttons (Minimize, Maximize/Restore, Close)
   if (!Config::Get().showMenuBar) {
+    // Subtle vertical divider separating tab/drag area from window caption controls
+    int divX = m_rcMinBtn.left - Theme::Get().Scale(6, m_hwnd);
+    int divPadY = Theme::Get().Scale(9, m_hwnd);
+    HPEN oldDivPen = (HPEN)SelectObject(hdcMem, Theme::Get().PenBorder());
+    MoveToEx(hdcMem, divX, divPadY, nullptr);
+    LineTo(hdcMem, divX, h - divPadY);
+    SelectObject(hdcMem, oldDivPen);
+
     bool isMax = IsZoomed(m_hwndParent);
     HFONT hCapFont = Theme::Get().GetIconFont(10, m_hwnd);
     HGDIOBJ oldCapFont = SelectObject(hdcMem, hCapFont);
@@ -1037,7 +1065,7 @@ LRESULT TabBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam,
     RECT rcClient;
     GetClientRect(hwnd, &rcClient);
     int w = rcClient.right - rcClient.left;
-    int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3, hwnd) : 0;
+    int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3 + 40, hwnd) : 0;
     int rightReservedW =
         capWidth + (m_showScrollButtons
             ? (Theme::Get().Scale(22, hwnd) * 2 + Theme::Get().Scale(10, hwnd))
@@ -1246,7 +1274,7 @@ LRESULT TabBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam,
     RECT rcClient;
     GetClientRect(hwnd, &rcClient);
     int w = rcClient.right - rcClient.left;
-    int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3, hwnd) : 0;
+    int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3 + 40, hwnd) : 0;
     int rightReservedW =
         capWidth + (m_showScrollButtons
             ? (Theme::Get().Scale(22, hwnd) * 2 + Theme::Get().Scale(10, hwnd))
