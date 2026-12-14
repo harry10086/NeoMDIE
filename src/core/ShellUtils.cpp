@@ -822,36 +822,84 @@ std::wstring GetItemInfoTip(const std::wstring& path, bool isFolder, uint64_t si
             tip += std::wstring(i18n.Pick(L"文件夹大小: ", L"資料夾大小: ", L"Folder size: ", L"フォルダー サイズ: ")) + Util::FormatBytes(size);
         }
 
-        // Fast scan of immediate items inside folder (up to 500 items)
-        std::wstring pattern = Util::CombinePath(path, L"*");
-        WIN32_FIND_DATAW wfd;
-        HANDLE hFind = FindFirstFileW(pattern.c_str(), &wfd);
-        if (hFind != INVALID_HANDLE_VALUE) {
-            int fileCount = 0;
-            int dirCount = 0;
-            do {
-                if (wcscmp(wfd.cFileName, L".") == 0 || wcscmp(wfd.cFileName, L"..") == 0) continue;
-                if (wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                    dirCount++;
-                } else {
-                    fileCount++;
-                }
-                if (fileCount + dirCount >= 500) break;
-            } while (FindNextFileW(hFind, &wfd));
-            FindClose(hFind);
+        // Skip synchronous directory scan on virtual/UNC/remote/CDROM paths to avoid hover stalls
+        bool skipChildScan = IsVirtualShellPath(path) ||
+                             (path.length() >= 2 && path[0] == L'\\' && path[1] == L'\\');
+        if (!skipChildScan && path.length() >= 2 && path[1] == L':') {
+            wchar_t dRoot[4] = { path[0], L':', L'\\', L'\0' };
+            UINT dt = GetDriveTypeW(dRoot);
+            if (dt == DRIVE_REMOTE || dt == DRIVE_CDROM || dt == DRIVE_NO_ROOT_DIR) {
+                skipChildScan = true;
+            }
+        }
 
-            if (!tip.empty()) tip += L"\n";
-            if (fileCount == 0 && dirCount == 0) {
-                tip += i18n.Pick(L"文件夹为空", L"資料夾是空的", L"Folder is empty", L"空のフォルダー");
-            } else {
-                wchar_t cntBuf[128];
-                StringCchPrintfW(cntBuf, 128,
-                    i18n.Pick(L"包含: %d 个文件，%d 个文件夹",
-                              L"包含: %d 個檔案，%d 個資料夾",
-                              L"Contains: %d files, %d folders",
-                              L"内容: %d 個のファイル、%d 個のフォルダー"),
-                    fileCount, dirCount);
-                tip += cntBuf;
+        if (!skipChildScan) {
+            struct FolderCountCacheEntry {
+                int fileCount = 0;
+                int dirCount = 0;
+                FILETIME modTime{ 0, 0 };
+                ULONGLONG tick = 0;
+            };
+            static std::mutex s_folderCountMtx;
+            static std::unordered_map<std::wstring, FolderCountCacheEntry> s_folderCountCache;
+
+            int fileCount = -1;
+            int dirCount = -1;
+            ULONGLONG now = GetTickCount64();
+            {
+                std::lock_guard<std::mutex> lock(s_folderCountMtx);
+                auto it = s_folderCountCache.find(path);
+                if (it != s_folderCountCache.end() &&
+                    (now - it->second.tick) < 30000 &&
+                    it->second.modTime.dwLowDateTime == modifiedTime.dwLowDateTime &&
+                    it->second.modTime.dwHighDateTime == modifiedTime.dwHighDateTime) {
+                    fileCount = it->second.fileCount;
+                    dirCount = it->second.dirCount;
+                }
+            }
+
+            if (fileCount < 0) {
+                // Fast scan of immediate items inside local folder (up to 500 items)
+                std::wstring pattern = Util::CombinePath(path, L"*");
+                WIN32_FIND_DATAW wfd;
+                HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &wfd,
+                                                FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                if (hFind != INVALID_HANDLE_VALUE) {
+                    fileCount = 0;
+                    dirCount = 0;
+                    do {
+                        if (wcscmp(wfd.cFileName, L".") == 0 || wcscmp(wfd.cFileName, L"..") == 0) continue;
+                        if (wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                            dirCount++;
+                        } else {
+                            fileCount++;
+                        }
+                        if (fileCount + dirCount >= 500) break;
+                    } while (FindNextFileW(hFind, &wfd));
+                    FindClose(hFind);
+
+                    std::lock_guard<std::mutex> lock(s_folderCountMtx);
+                    if (s_folderCountCache.size() >= 256) {
+                        s_folderCountCache.clear();
+                    }
+                    s_folderCountCache[path] = { fileCount, dirCount, modifiedTime, now };
+                }
+            }
+
+            if (fileCount >= 0 && dirCount >= 0) {
+                if (!tip.empty()) tip += L"\n";
+                if (fileCount == 0 && dirCount == 0) {
+                    tip += i18n.Pick(L"文件夹为空", L"資料夾是空的", L"Folder is empty", L"空のフォルダー");
+                } else {
+                    wchar_t cntBuf[128];
+                    StringCchPrintfW(cntBuf, 128,
+                        i18n.Pick(L"包含: %d 个文件，%d 个文件夹",
+                                  L"包含: %d 個檔案，%d 個資料夾",
+                                  L"Contains: %d files, %d folders",
+                                  L"内容: %d 個のファイル、%d 個のフォルダー"),
+                        fileCount, dirCount);
+                    tip += cntBuf;
+                }
             }
         }
     } else {
@@ -3968,7 +4016,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.1.8";
+        const std::wstring currentVer = L"v1.1.9";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

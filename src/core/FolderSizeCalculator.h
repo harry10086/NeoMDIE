@@ -15,17 +15,19 @@ public:
     void CancelAll();
 
 private:
-    void WorkerLoop();
-    uint64_t CalculateRecursive(const std::wstring& path, std::atomic<bool>& cancelToken);
+    struct State {
+        std::vector<std::wstring> queue;
+        std::mutex queueLock;
+        std::condition_variable cv;
+        std::atomic<HWND> notifyWnd{ nullptr };
+        std::atomic<UINT> notifyMsg{ 0 };
+        std::atomic<bool> running{ true };
+        std::atomic<bool> cancelCurrent{ false };
+    };
 
-    std::vector<std::wstring> m_queue;
-    std::mutex m_queueLock;
-    std::condition_variable m_cv;
+    static void WorkerLoop(std::shared_ptr<State> state);
+    static uint64_t CalculateRecursive(const std::wstring& path, const std::shared_ptr<State>& state);
 
-    HWND m_notifyWnd = nullptr;
-    UINT m_notifyMsg = 0;
-
-    std::atomic<bool> m_running = false;
-    std::atomic<bool> m_cancelCurrent = false;
+    std::shared_ptr<State> m_state;
     std::thread m_workerThread;
 };

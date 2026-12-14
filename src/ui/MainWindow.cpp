@@ -738,7 +738,7 @@ void MainWindow::BuildMenu() {
     // 7. 帮助 (H) Help Menu
     // =========================================================================
     HMENU hHelpMenu = CreatePopupMenu();
-    AppendMenuW(hHelpMenu, MF_STRING, ID_HELP_GITHUB, i18n.Pick(L"NeoMDIE 开源仓库(&G)", L"NeoMDIE 開源倉庫(&G)", L"NeoMDIE GitHub Repository(&G)", L"NeoMDIE GitHub リポジトリ(&G)"));
+    AppendMenuW(hHelpMenu, MF_STRING, ID_HELP_GITHUB, i18n.Pick(L"帮助文档(&H)", L"說明文件(&H)", L"Help Documentation(&H)", L"ヘルプ ドキュメント(&H)"));
     AppendMenuW(hHelpMenu, MF_STRING, ID_HELP_CHECK_UPDATES, i18n.Pick(L"检查更新(&U)...", L"檢查更新(&U)...", L"Check for Updates(&U)...", L"アップデートの確認(&U)..."));
     AppendMenuW(hHelpMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hHelpMenu, MF_STRING, ID_HELP_ABOUT, i18n.Pick(L"关于 NeoMDIE(&A)...", L"關於 NeoMDIE(&A)...", L"About NeoMDIE(&A)...", L"NeoMDIE について(&A)..."));
@@ -3267,7 +3267,7 @@ void MainWindow::OnCommand(UINT cmdId) {
         break;
     }
     case ID_HELP_GITHUB:
-        ShellExecuteW(nullptr, L"open", L"https://github.com/harry10086/NeoMDIE", nullptr, nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", L"https://github.com/harry10086/NeoMDIE/blob/main/NeoMDIE_User_Guide.md", nullptr, nullptr, SW_SHOWNORMAL);
         break;
     case ID_VIEW_DARK_MODE: {
         Theme::Get().ToggleTheme();

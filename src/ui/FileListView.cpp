@@ -2,6 +2,7 @@
 #include "FileListView.h"
 #include "resource.h"
 #include <unordered_set>
+#include <list>
 #include <propkey.h>
 #include <propsys.h>
 #include <gdiplus.h>
@@ -16,6 +17,103 @@
 
 const UINT FileListView::WM_NOTIFY_DIR_CHANGED;
 const UINT FileListView::WM_NOTIFY_FOLDER_SIZE;
+
+namespace {
+class SharedThumbnailCache {
+public:
+    static constexpr size_t kMaxThumbEntries = 400;
+    static constexpr size_t kMaxDimEntries = 600;
+
+    static SharedThumbnailCache& Get() {
+        static SharedThumbnailCache instance;
+        return instance;
+    }
+
+    std::shared_ptr<FileListView::SharedThumbBitmap> GetThumb(const std::wstring& path, FILETIME modTime) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_thumbMap.find(path);
+        if (it == m_thumbMap.end()) return nullptr;
+        if (it->second.modTime.dwLowDateTime != modTime.dwLowDateTime ||
+            it->second.modTime.dwHighDateTime != modTime.dwHighDateTime) {
+            m_thumbLru.erase(it->second.lruIt);
+            m_thumbMap.erase(it);
+            return nullptr;
+        }
+        m_thumbLru.splice(m_thumbLru.begin(), m_thumbLru, it->second.lruIt);
+        return it->second.bmp;
+    }
+
+    bool HasThumb(const std::wstring& path, FILETIME modTime) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_thumbMap.find(path);
+        if (it == m_thumbMap.end()) return false;
+        return (it->second.modTime.dwLowDateTime == modTime.dwLowDateTime &&
+                it->second.modTime.dwHighDateTime == modTime.dwHighDateTime);
+    }
+
+    void PutThumb(const std::wstring& path, FILETIME modTime, std::shared_ptr<FileListView::SharedThumbBitmap> bmp) {
+        if (!bmp || !bmp->hbmp) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_thumbMap.find(path);
+        if (it != m_thumbMap.end()) {
+            it->second.bmp = std::move(bmp);
+            it->second.modTime = modTime;
+            m_thumbLru.splice(m_thumbLru.begin(), m_thumbLru, it->second.lruIt);
+            return;
+        }
+        m_thumbLru.push_front(path);
+        m_thumbMap[path] = { std::move(bmp), modTime, m_thumbLru.begin() };
+        while (m_thumbMap.size() > kMaxThumbEntries && !m_thumbLru.empty()) {
+            const std::wstring& oldestKey = m_thumbLru.back();
+            m_thumbMap.erase(oldestKey);
+            m_thumbLru.pop_back();
+        }
+    }
+
+    std::wstring GetDim(const std::wstring& path) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_dimMap.find(path);
+        if (it == m_dimMap.end()) return L"";
+        m_dimLru.splice(m_dimLru.begin(), m_dimLru, it->second.lruIt);
+        return it->second.dim;
+    }
+
+    void PutDim(const std::wstring& path, const std::wstring& dim) {
+        if (dim.empty()) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_dimMap.find(path);
+        if (it != m_dimMap.end()) {
+            it->second.dim = dim;
+            m_dimLru.splice(m_dimLru.begin(), m_dimLru, it->second.lruIt);
+            return;
+        }
+        m_dimLru.push_front(path);
+        m_dimMap[path] = { dim, m_dimLru.begin() };
+        while (m_dimMap.size() > kMaxDimEntries && !m_dimLru.empty()) {
+            const std::wstring& oldestKey = m_dimLru.back();
+            m_dimMap.erase(oldestKey);
+            m_dimLru.pop_back();
+        }
+    }
+
+private:
+    struct ThumbNode {
+        std::shared_ptr<FileListView::SharedThumbBitmap> bmp;
+        FILETIME modTime{ 0, 0 };
+        std::list<std::wstring>::iterator lruIt;
+    };
+    struct DimNode {
+        std::wstring dim;
+        std::list<std::wstring>::iterator lruIt;
+    };
+
+    std::mutex m_mutex;
+    std::list<std::wstring> m_thumbLru;
+    std::unordered_map<std::wstring, ThumbNode> m_thumbMap;
+    std::list<std::wstring> m_dimLru;
+    std::unordered_map<std::wstring, DimNode> m_dimMap;
+};
+} // namespace
 
 static void DrawDriveCapacityBar(HDC hdc, const RECT& barRc, uint64_t freeBytes, uint64_t totalBytes) {
     if (totalBytes == 0 || barRc.right <= barRc.left || barRc.bottom <= barRc.top) return;
@@ -37,7 +135,23 @@ static void DrawDriveCapacityBar(HDC hdc, const RECT& barRc, uint64_t freeBytes,
     }
 }
 
-static void DrawThumbnail(HDC hdc, const RECT& rcIcon, HBITMAP hbmp, bool isSelected, bool isHot, HWND hwnd) {
+static bool DetectBitmapHasAlpha(HBITMAP hbmp) {
+    if (!hbmp) return false;
+    DIBSECTION ds = { 0 };
+    if (GetObject(hbmp, sizeof(ds), &ds) == sizeof(ds) && ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32) {
+        const uint32_t* pPixels = (const uint32_t*)ds.dsBm.bmBits;
+        int totalPixels = ds.dsBm.bmWidth * ds.dsBm.bmHeight;
+        int step = (totalPixels > 1024) ? (totalPixels / 512) : 1;
+        for (int i = 0; i < totalPixels; i += step) {
+            if (((pPixels[i] >> 24) & 0xFF) > 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void DrawThumbnail(HDC hdc, const RECT& rcIcon, HBITMAP hbmp, bool hasAlpha, bool isSelected, bool isHot, HWND hwnd) {
     BITMAP bm;
     if (!GetObject(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return;
 
@@ -65,35 +179,31 @@ static void DrawThumbnail(HDC hdc, const RECT& rcIcon, HBITMAP hbmp, bool isSele
     HBRUSH hbrBg = isSelected ? Theme::Get().BrushSelected() : (isHot ? Theme::Get().BrushHover() : Theme::Get().BrushBackground());
     FillRect(hdc, &rcIcon, hbrBg);
 
-    // High quality bicubic rendering via GDI+
-    Gdiplus::Graphics g(hdc);
-    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-
-    DIBSECTION ds = { 0 };
-    if (GetObject(hbmp, sizeof(ds), &ds) == sizeof(ds) && ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32) {
-        uint32_t* pPixels = (uint32_t*)ds.dsBm.bmBits;
-        int totalPixels = ds.dsBm.bmWidth * ds.dsBm.bmHeight;
-        bool hasNonZeroAlpha = false;
-        int step = (totalPixels > 1024) ? (totalPixels / 512) : 1;
-        for (int i = 0; i < totalPixels; i += step) {
-            BYTE a = (pPixels[i] >> 24) & 0xFF;
-            if (a > 0) {
-                hasNonZeroAlpha = true;
-                break;
-            }
-        }
-
-        if (hasNonZeroAlpha) {
+    if (hasAlpha) {
+        DIBSECTION ds = { 0 };
+        if (GetObject(hbmp, sizeof(ds), &ds) == sizeof(ds) && ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32) {
+            Gdiplus::Graphics g(hdc);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
             Gdiplus::Bitmap gpBmp(ds.dsBm.bmWidth, ds.dsBm.bmHeight, ds.dsBm.bmWidthBytes, PixelFormat32bppPARGB, (BYTE*)ds.dsBm.bmBits);
             g.DrawImage(&gpBmp, posX, posY, drawW, drawH);
             return;
         }
     }
 
-    Gdiplus::Bitmap gpBmp(hbmp, nullptr);
-    g.DrawImage(&gpBmp, posX, posY, drawW, drawH);
+    // Fast GDI HALFTONE path for opaque thumbnails (JPG/video/etc.)
+    HDC hdcMem = CreateCompatibleDC(hdc);
+    if (hdcMem) {
+        HGDIOBJ oldBmp = SelectObject(hdcMem, hbmp);
+        int oldMode = SetStretchBltMode(hdc, HALFTONE);
+        POINT oldOrg = { 0 };
+        SetBrushOrgEx(hdc, 0, 0, &oldOrg);
+        StretchBlt(hdc, posX, posY, drawW, drawH, hdcMem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+        SetBrushOrgEx(hdc, oldOrg.x, oldOrg.y, nullptr);
+        SetStretchBltMode(hdc, oldMode);
+        SelectObject(hdcMem, oldBmp);
+        DeleteDC(hdcMem);
+    }
 }
 
 static void DrawSmoothCheckmark(HDC hdc, const RECT& rcBox, HWND hwnd) {
@@ -135,10 +245,7 @@ FileListView::~FileListView() {
         DeleteObject(m_hFontRowMetric);
         m_hFontRowMetric = nullptr;
     }
-    m_searchCancelled = true;
-    if (m_searchThread.joinable()) {
-        m_searchThread.detach();
-    }
+    CancelSearch();
     if (m_pDropTarget && m_hwnd) {
         RevokeDragDrop(m_hwnd);
         m_pDropTarget->Release();
@@ -965,6 +1072,7 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
         }
     }
 
+    CancelSearch();
     m_calcSize.CancelAll();
     CancelCustomIconLoader();
     ClearThumbnails();
@@ -1119,8 +1227,12 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
             HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             std::vector<NeoShellItem> items;
             bool ok = ShellUtils::EnumerateDirectory(path, showHidden, items, hideDot);
-            auto* pRes = new AsyncNavResult{ gen, path, ok, std::move(items) };
-            PostMessageW(hwnd, WM_ASYNC_NAV_COMPLETE, 0, (LPARAM)pRes);
+            if (IsWindow(hwnd)) {
+                auto* pRes = new AsyncNavResult{ gen, path, ok, std::move(items) };
+                if (!PostMessageW(hwnd, WM_ASYNC_NAV_COMPLETE, 0, (LPARAM)pRes)) {
+                    delete pRes;
+                }
+            }
             if (SUCCEEDED(hrCom)) {
                 CoUninitialize();
             }
@@ -1132,9 +1244,91 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
     m_isNavLoading = false;
     m_showNavLoadingCard = false;
     KillTimer(m_hwnd, 706);
+
     std::vector<NeoShellItem> items;
-    if (!ShellUtils::EnumerateDirectory(normalized, m_showHidden, items, m_hideDotFiles)) {
-        return false;
+    bool isThisPC = (normalized == L"This PC" || normalized == L"此电脑" ||
+                     _wcsicmp(normalized.c_str(), L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") == 0);
+    if (isThisPC) {
+        if (!ShellUtils::EnumerateDirectory(normalized, m_showHidden, items, m_hideDotFiles)) {
+            return false;
+        }
+    } else {
+        // Hybrid fast-sync + automatic async spillover:
+        // Small/normal local folders finish within a few ms with zero flicker;
+        // huge directories or busy HDDs (>45ms) spill seamlessly to background async loading.
+        struct LocalNavShared {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool done = false;
+            bool ok = false;
+            bool handedOff = false;
+            std::vector<NeoShellItem> items;
+        };
+        auto shared = std::make_shared<LocalNavShared>();
+        int gen = ++m_navGeneration;
+
+        std::thread([shared, hwnd = m_hwnd, path = normalized, showHidden = m_showHidden, hideDot = m_hideDotFiles, gen]() {
+            HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            std::vector<NeoShellItem> localItems;
+            bool ok = ShellUtils::EnumerateDirectory(path, showHidden, localItems, hideDot);
+            bool postAsync = false;
+            {
+                std::lock_guard<std::mutex> lock(shared->mtx);
+                if (shared->handedOff) {
+                    postAsync = true;
+                } else {
+                    shared->ok = ok;
+                    shared->items = std::move(localItems);
+                    shared->done = true;
+                }
+            }
+            if (!postAsync) {
+                shared->cv.notify_one();
+            } else if (IsWindow(hwnd)) {
+                auto* pRes = new AsyncNavResult{ gen, path, ok, std::move(localItems) };
+                if (!PostMessageW(hwnd, WM_ASYNC_NAV_COMPLETE, 0, (LPARAM)pRes)) {
+                    delete pRes;
+                }
+            }
+            if (SUCCEEDED(hrCom)) {
+                CoUninitialize();
+            }
+        }).detach();
+
+        bool finishedInTime = false;
+        bool enumOk = false;
+        {
+            std::unique_lock<std::mutex> lock(shared->mtx);
+            if (shared->cv.wait_for(lock, std::chrono::milliseconds(45), [&shared]() { return shared->done; })) {
+                finishedInTime = true;
+                enumOk = shared->ok;
+                items = std::move(shared->items);
+            } else {
+                shared->handedOff = true;
+            }
+        }
+
+        if (!finishedInTime) {
+            m_isNavLoading = true;
+            m_showNavLoadingCard = false;
+            SetTimer(m_hwnd, 706, 250, nullptr);
+            m_allItems.clear();
+            m_filteredIndices.clear();
+            ListView_SetItemCountEx(m_hwnd, 0, 0);
+            ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            if (onStatusText) {
+                auto& i18n = I18n::Get();
+                onStatusText(i18n.Pick(L"正在加载目录...", L"正在載入目錄...", L"Loading folder...", L"フォルダーを読み込み中..."));
+            }
+            if (onPathChanged) {
+                onPathChanged(m_currentPath);
+            }
+            InvalidateRect(m_hwnd, nullptr, TRUE);
+            return true;
+        }
+        if (!enumOk) {
+            return false;
+        }
     }
 
     m_allItems = std::move(items);
@@ -1157,16 +1351,19 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
     } else if (m_viewMode == 5 && m_pendingSelectPath.empty()) {
         SendMessageW(m_hwnd, WM_HSCROLL, SB_LEFT, 0);
     }
+    bool doPendingRename = false;
     if (!m_pendingSelectPath.empty()) {
         std::wstring target = m_pendingSelectPath;
         m_pendingSelectPath.clear();
-        bool doRename = m_pendingRenameAfterSelect;
+        doPendingRename = m_pendingRenameAfterSelect;
         m_pendingRenameAfterSelect = false;
         SelectItemByPath(target);
-        if (doRename) StartRename();
     }
     SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(m_hwnd, nullptr, FALSE);
+    if (doPendingRename) {
+        StartRename();
+    }
 
     if (!ShellUtils::IsVirtualShellPath(normalized)) {
         m_watcher.Watch(normalized, m_hwnd, WM_NOTIFY_DIR_CHANGED);
@@ -1191,10 +1388,7 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
 
 void FileListView::Refresh() {
     PaneViewState savedState = GetViewState();
-    m_searchCancelled = true;
-    if (m_searchThread.joinable()) {
-        m_searchThread.detach();
-    }
+    CancelSearch();
     m_calcSize.CancelAll();
     CancelCustomIconLoader();
     ClearThumbnails();
@@ -1267,8 +1461,19 @@ void FileListView::Refresh() {
 
     SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
     RestoreViewState(savedState);
+    bool doPendingRename = false;
+    if (!m_pendingSelectPath.empty()) {
+        std::wstring target = m_pendingSelectPath;
+        m_pendingSelectPath.clear();
+        doPendingRename = m_pendingRenameAfterSelect;
+        m_pendingRenameAfterSelect = false;
+        SelectItemByPath(target);
+    }
     SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(m_hwnd, nullptr, FALSE);
+    if (doPendingRename) {
+        StartRename();
+    }
 
     m_watcher.Watch(m_currentPath, m_hwnd, WM_NOTIFY_DIR_CHANGED);
 
@@ -1331,11 +1536,23 @@ void FileListView::GoUp() {
     NavigateTo(parent, true, pFoundState);
 }
 
-void FileListView::SetFilter(const std::wstring& query, bool subfolders, bool matchCase) {
-    m_searchCancelled = true;
+void FileListView::CancelSearch() {
+    if (m_searchCancelToken) {
+        m_searchCancelToken->store(true);
+        m_searchCancelToken.reset();
+    }
+    m_searchGeneration++;
+    m_searchFlushPending = false;
+    if (m_hwnd) {
+        KillTimer(m_hwnd, 707);
+    }
     if (m_searchThread.joinable()) {
         m_searchThread.detach();
     }
+}
+
+void FileListView::SetFilter(const std::wstring& query, bool subfolders, bool matchCase) {
+    CancelSearch();
 
     if (m_filterQuery == query && !subfolders) {
         return;
@@ -1343,7 +1560,6 @@ void FileListView::SetFilter(const std::wstring& query, bool subfolders, bool ma
 
     m_filterQuery = query;
     if (subfolders && !query.empty() && m_currentPath != L"This PC" && m_currentPath != L"此电脑") {
-        m_searchCancelled = false;
         m_allItems.clear();
         m_filteredIndices.clear();
         ListView_SetItemCountEx(m_hwnd, 0, 0);
@@ -1360,7 +1576,11 @@ void FileListView::SetFilter(const std::wstring& query, bool subfolders, bool ma
 
 void FileListView::SearchRecursive(const std::wstring& rootDir, const std::wstring& query, bool matchCase) {
     HWND hwndTarget = m_hwnd; // Post directly to this pane's ListView so ListSubclassProc handles it
-    m_searchThread = std::thread([this, rootDir, query, matchCase, hwndTarget]() {
+    auto cancelToken = std::make_shared<std::atomic<bool>>(false);
+    m_searchCancelToken = cancelToken;
+    int searchGen = ++m_searchGeneration;
+
+    m_searchThread = std::thread([rootDir, query, matchCase, hwndTarget, cancelToken, searchGen]() {
         std::vector<std::wstring> dirsToSearch = { rootDir };
         std::wstring lowerQuery = query;
         if (!matchCase) {
@@ -1370,8 +1590,8 @@ void FileListView::SearchRecursive(const std::wstring& rootDir, const std::wstri
         std::vector<NeoShellItem>* pBatch = new std::vector<NeoShellItem>();
         int totalFound = 0;
 
-        while (!dirsToSearch.empty() && !m_searchCancelled && totalFound < 2000) {
-            std::wstring curDir = dirsToSearch.back();
+        while (!dirsToSearch.empty() && !cancelToken->load() && totalFound < 2000) {
+            std::wstring curDir = std::move(dirsToSearch.back());
             dirsToSearch.pop_back();
 
             std::wstring searchPattern = Util::CombinePath(curDir, L"*");
@@ -1380,7 +1600,7 @@ void FileListView::SearchRecursive(const std::wstring& rootDir, const std::wstri
                                             FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
             if (hFind != INVALID_HANDLE_VALUE) {
                 do {
-                    if (m_searchCancelled) break;
+                    if (cancelToken->load()) break;
                     if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
                     std::wstring name = fd.cFileName;
                     std::wstring full = Util::CombinePath(curDir, name);
@@ -1405,30 +1625,36 @@ void FileListView::SearchRecursive(const std::wstring& rootDir, const std::wstri
                         item.isSizeCalculated = true;
                         item.iconIndex = ShellUtils::GetItemIconIndex(full, fd.dwFileAttributes, isFolder, true);
                         item.typeName = isFolder ? I18n::Get().T(StringId::Folder) : ShellUtils::GetItemTypeName(full, fd.dwFileAttributes);
-                        pBatch->push_back(item);
+                        pBatch->push_back(std::move(item));
                         totalFound++;
 
-                        if (pBatch->size() >= 30) {
-                            PostMessageW(m_hwnd, WM_SEARCH_BATCH, (WPARAM)this, (LPARAM)pBatch);
-                            pBatch = new std::vector<NeoShellItem>();
+                        if (pBatch->size() >= 60) {
+                            if (!cancelToken->load() && IsWindow(hwndTarget) &&
+                                PostMessageW(hwndTarget, WM_SEARCH_BATCH, (WPARAM)searchGen, (LPARAM)pBatch)) {
+                                pBatch = new std::vector<NeoShellItem>();
+                            } else {
+                                pBatch->clear();
+                                break;
+                            }
                             Sleep(10);
                         }
                     }
 
                     if (isFolder && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                        dirsToSearch.push_back(full);
+                        dirsToSearch.push_back(std::move(full));
                     }
                 } while (FindNextFileW(hFind, &fd));
                 FindClose(hFind);
             }
         }
 
-        if (pBatch->empty()) {
+        if (pBatch->empty() || cancelToken->load() || !IsWindow(hwndTarget) ||
+            !PostMessageW(hwndTarget, WM_SEARCH_BATCH, (WPARAM)searchGen, (LPARAM)pBatch)) {
             delete pBatch;
-        } else {
-            PostMessageW(m_hwnd, WM_SEARCH_BATCH, (WPARAM)this, (LPARAM)pBatch);
         }
-        PostMessageW(m_hwnd, WM_SEARCH_COMPLETE, (WPARAM)this, (LPARAM)totalFound);
+        if (!cancelToken->load() && IsWindow(hwndTarget)) {
+            PostMessageW(hwndTarget, WM_SEARCH_COMPLETE, (WPARAM)searchGen, (LPARAM)totalFound);
+        }
     });
 }
 
@@ -2560,6 +2786,7 @@ void FileListView::OnFolderSizeReady(FolderSizeResult* pRes) {
         if (m_allItems[i].fullPath == pRes->folderPath) {
             m_allItems[i].size = pRes->totalSize;
             m_allItems[i].isSizeCalculated = true;
+            m_allItems[i].cachedSizeValid = false;
             InvalidateRect(m_hwnd, nullptr, FALSE);
             NotifyStatus();
             break;
@@ -2568,22 +2795,102 @@ void FileListView::OnFolderSizeReady(FolderSizeResult* pRes) {
     delete pRes;
 }
 
+void FileListView::GetVisibleRowRange(int& outFirst, int& outLast) const {
+    outFirst = 0;
+    outLast = -1;
+    int count = (int)m_filteredIndices.size();
+    if (!m_hwnd || count <= 0) return;
+
+    if (m_viewMode == 0 || m_viewMode == 5) {
+        int top = ListView_GetTopIndex(m_hwnd);
+        int perPage = ListView_GetCountPerPage(m_hwnd);
+        if (top < 0) top = 0;
+        if (perPage < 1) perPage = 30;
+        outFirst = (top < count) ? top : (count - 1);
+        outLast = (std::min)(count - 1, outFirst + perPage);
+        return;
+    }
+
+    RECT rcClient = { 0 };
+    GetClientRect(m_hwnd, &rcClient);
+    if (rcClient.bottom <= rcClient.top) {
+        outFirst = 0;
+        outLast = (std::min)(count - 1, 40);
+        return;
+    }
+
+    // Binary search first item with rc.bottom > rcClient.top
+    int lo = 0, hi = count - 1, firstVis = count;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        RECT rc = { 0 };
+        if (ListView_GetItemRect(m_hwnd, mid, &rc, LVIR_BOUNDS)) {
+            if (rc.bottom > rcClient.top) {
+                firstVis = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if (firstVis >= count) {
+        outFirst = 0;
+        outLast = (std::min)(count - 1, 40);
+        return;
+    }
+
+    // Walk back slightly for multi-column icon rows sharing the same vertical band
+    int startRow = (std::max)(0, firstVis - 16);
+    int endRow = firstVis;
+    for (int i = firstVis; i < count; ++i) {
+        RECT rc = { 0 };
+        if (!ListView_GetItemRect(m_hwnd, i, &rc, LVIR_BOUNDS)) break;
+        if (rc.top > rcClient.bottom) break;
+        endRow = i;
+    }
+    outFirst = startRow;
+    outLast = endRow;
+}
+
+void FileListView::ScheduleViewportRefresh() {
+    if (!m_hwnd || m_filteredIndices.empty()) return;
+    KillTimer(m_hwnd, 708);
+    SetTimer(m_hwnd, 708, 90, nullptr);
+}
+
 void FileListView::CancelCustomIconLoader() {
-    m_iconNavGeneration++;
+    if (m_iconNavGeneration) {
+        (*m_iconNavGeneration)++;
+    }
     if (m_iconThread.joinable()) {
         m_iconThread.detach();
     }
 }
 
 void FileListView::StartCustomIconLoader() {
-    CancelCustomIconLoader();
+    int count = (int)m_filteredIndices.size();
+    if (count <= 0) {
+        CancelCustomIconLoader();
+        return;
+    }
 
     struct CustomIconTask {
         std::wstring fullPath;
         DWORD attributes;
     };
     std::vector<CustomIconTask> tasks;
-    for (const auto& item : m_allItems) {
+
+    int visFirst = 0, visLast = -1;
+    GetVisibleRowRange(visFirst, visLast);
+    int bufFirst = (std::max)(0, visFirst - 40);
+    int bufLast = (std::min)(count - 1, visLast + 80);
+
+    auto tryAddRow = [&](int row) {
+        if (row < 0 || row >= count) return;
+        const auto& item = m_allItems[m_filteredIndices[row]];
         if (!item.isFolder) {
             const std::wstring& ext = item.ext;
             if (ext == L".exe" || ext == L".lnk" || ext == L".ico" || ext == L".cur" || ext == L".scr") {
@@ -2592,20 +2899,29 @@ void FileListView::StartCustomIconLoader() {
                 }
             }
         }
-    }
+    };
+
+    // Tier 1: visible rows first
+    for (int r = visFirst; r <= visLast; ++r) tryAddRow(r);
+    // Tier 2: preload buffer around viewport
+    for (int r = visLast + 1; r <= bufLast; ++r) tryAddRow(r);
+    for (int r = visFirst - 1; r >= bufFirst; --r) tryAddRow(r);
 
     if (tasks.empty()) return;
 
-    int curGen = m_iconNavGeneration.load();
+    CancelCustomIconLoader();
+
+    auto iconGen = m_iconNavGeneration;
+    int curGen = iconGen->load();
     HWND hwnd = m_hwnd;
 
-    m_iconThread = std::thread([hwnd, curGen, tasks = std::move(tasks), this]() {
+    m_iconThread = std::thread([hwnd, curGen, iconGen, tasks = std::move(tasks)]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         bool updatedAny = false;
         DWORD lastNotify = GetTickCount();
 
         for (size_t i = 0; i < tasks.size(); ++i) {
-            if (m_iconNavGeneration.load() != curGen) {
+            if (iconGen->load() != curGen) {
                 CoUninitialize();
                 return;
             }
@@ -2617,7 +2933,9 @@ void FileListView::StartCustomIconLoader() {
 
             DWORD now = GetTickCount();
             if (updatedAny && (now - lastNotify >= 250 || i == tasks.size() - 1)) {
-                PostMessageW(hwnd, WM_REFRESH_ICONS, (WPARAM)curGen, 0);
+                if (iconGen->load() == curGen && IsWindow(hwnd)) {
+                    PostMessageW(hwnd, WM_REFRESH_ICONS, (WPARAM)curGen, 0);
+                }
                 lastNotify = now;
                 updatedAny = false;
             }
@@ -2627,7 +2945,12 @@ void FileListView::StartCustomIconLoader() {
 }
 
 void FileListView::CancelThumbnailLoader() {
-    m_thumbNavGeneration++;
+    if (m_thumbNavGeneration) {
+        (*m_thumbNavGeneration)++;
+    }
+    if (m_hwnd) {
+        KillTimer(m_hwnd, 708);
+    }
     if (m_thumbThread.joinable()) {
         m_thumbThread.detach();
     }
@@ -2635,86 +2958,98 @@ void FileListView::CancelThumbnailLoader() {
 
 void FileListView::ClearThumbnails() {
     CancelThumbnailLoader();
-    std::lock_guard<std::mutex> lock(m_thumbMutex);
-    for (auto& pair : m_thumbnailMap) {
-        if (pair.second) {
-            DeleteObject(pair.second);
-        }
-    }
-    m_thumbnailMap.clear();
-    m_dimensionsMap.clear();
 }
 
-HBITMAP FileListView::GetThumbnail(const std::wstring& path) {
-    std::lock_guard<std::mutex> lock(m_thumbMutex);
-    auto it = m_thumbnailMap.find(path);
-    if (it != m_thumbnailMap.end()) {
-        return it->second;
-    }
-    return nullptr;
+std::shared_ptr<FileListView::SharedThumbBitmap> FileListView::GetThumbnail(const std::wstring& path, FILETIME modTime) {
+    return SharedThumbnailCache::Get().GetThumb(path, modTime);
 }
 
 std::wstring FileListView::GetDimensions(const std::wstring& path) {
-    std::lock_guard<std::mutex> lock(m_thumbMutex);
-    auto it = m_dimensionsMap.find(path);
-    if (it != m_dimensionsMap.end()) {
-        return it->second;
-    }
-    return L"";
+    return SharedThumbnailCache::Get().GetDim(path);
 }
 
 void FileListView::StartThumbnailLoader() {
-    CancelThumbnailLoader();
-
     // Only load thumbnails for icon, tiles, and content view modes
     if (m_viewMode != 1 && m_viewMode != 2 && m_viewMode != 3 && m_viewMode != 6 && m_viewMode != 7) {
+        CancelThumbnailLoader();
+        return;
+    }
+
+    int count = (int)m_filteredIndices.size();
+    if (count <= 0) {
+        CancelThumbnailLoader();
         return;
     }
 
     struct ThumbTask {
         std::wstring fullPath;
+        FILETIME modTime;
         bool isFolder;
     };
     std::vector<ThumbTask> tasks;
-    for (const auto& item : m_allItems) {
-        if (item.isDrive || item.isFolder) continue; // Folders must always use system folder icons, never load thumbnails!
-        if (ShellUtils::IsVirtualShellPath(item.fullPath)) continue;
-        if (ShellUtils::CanHaveThumbnail(item.ext)) {
-            // Check if already in cache
-            {
-                std::lock_guard<std::mutex> lock(m_thumbMutex);
-                if (m_thumbnailMap.count(item.fullPath) > 0) continue;
-            }
-            tasks.push_back({ item.fullPath, false });
+
+    int visFirst = 0, visLast = -1;
+    GetVisibleRowRange(visFirst, visLast);
+    int bufFirst = (std::max)(0, visFirst - 36);
+    int bufLast = (std::min)(count - 1, visLast + 60);
+
+    auto& cache = SharedThumbnailCache::Get();
+    bool isContentView = (m_viewMode == 7);
+
+    auto tryAddRow = [&](int row) {
+        if (row < 0 || row >= count) return;
+        const auto& item = m_allItems[m_filteredIndices[row]];
+        if (item.isDrive || item.isFolder) return; // Folders must always use system folder icons
+        if (ShellUtils::IsVirtualShellPath(item.fullPath)) return;
+        if (!ShellUtils::CanHaveThumbnail(item.ext)) return;
+        if (cache.HasThumb(item.fullPath, item.modifiedTime) &&
+            (!isContentView || !cache.GetDim(item.fullPath).empty())) {
+            return;
         }
-    }
+        tasks.push_back({ item.fullPath, item.modifiedTime, false });
+    };
+
+    // Tier 1: visible rows first (instant first-screen thumbnails)
+    for (int r = visFirst; r <= visLast; ++r) tryAddRow(r);
+    // Tier 2: preload buffer below and above viewport
+    for (int r = visLast + 1; r <= bufLast; ++r) tryAddRow(r);
+    for (int r = visFirst - 1; r >= bufFirst; --r) tryAddRow(r);
 
     if (tasks.empty()) return;
 
-    int curGen = m_thumbNavGeneration.load();
+    CancelThumbnailLoader();
+
+    auto thumbGen = m_thumbNavGeneration;
+    int curGen = thumbGen->load();
     HWND hwnd = m_hwnd;
     int targetSize = 256;
-    bool isContentView = (m_viewMode == 7);
 
-    m_thumbThread = std::thread([hwnd, curGen, tasks = std::move(tasks), targetSize, isContentView, this]() {
+    m_thumbThread = std::thread([hwnd, curGen, thumbGen, tasks = std::move(tasks), targetSize, isContentView]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         bool updatedAny = false;
         DWORD lastNotify = GetTickCount();
+        auto& sharedCache = SharedThumbnailCache::Get();
 
         for (size_t i = 0; i < tasks.size(); ++i) {
-            if (m_thumbNavGeneration.load() != curGen) {
+            if (thumbGen->load() != curGen) {
                 CoUninitialize();
                 return;
             }
 
-            HBITMAP hbmp = ShellUtils::GetThumbnail(tasks[i].fullPath, targetSize);
-            if (hbmp) {
-                std::lock_guard<std::mutex> lock(m_thumbMutex);
-                m_thumbnailMap[tasks[i].fullPath] = hbmp;
-                updatedAny = true;
+            if (!sharedCache.HasThumb(tasks[i].fullPath, tasks[i].modTime)) {
+                HBITMAP hbmp = ShellUtils::GetThumbnail(tasks[i].fullPath, targetSize);
+                if (hbmp) {
+                    bool hasAlpha = DetectBitmapHasAlpha(hbmp);
+                    auto sharedBmp = std::make_shared<SharedThumbBitmap>();
+                    sharedBmp->hbmp = hbmp;
+                    sharedBmp->hasAlpha = hasAlpha;
+                    sharedCache.PutThumb(tasks[i].fullPath, tasks[i].modTime, std::move(sharedBmp));
+                    updatedAny = true;
+                }
             }
 
-            if (isContentView && !tasks[i].isFolder && !ShellUtils::IsVirtualShellPath(tasks[i].fullPath)) {
+            if (isContentView && !tasks[i].isFolder && !ShellUtils::IsVirtualShellPath(tasks[i].fullPath) &&
+                sharedCache.GetDim(tasks[i].fullPath).empty()) {
                 IShellItem2* pItem2 = nullptr;
                 if (SUCCEEDED(SHCreateItemFromParsingName(tasks[i].fullPath.c_str(), nullptr, IID_PPV_ARGS(&pItem2)))) {
                     LPWSTR pszDim = nullptr;
@@ -2727,8 +3062,7 @@ void FileListView::StartThumbnailLoader() {
                         }
                         CoTaskMemFree(pszDim);
                         if (!cleanDim.empty()) {
-                            std::lock_guard<std::mutex> lock(m_thumbMutex);
-                            m_dimensionsMap[tasks[i].fullPath] = cleanDim;
+                            sharedCache.PutDim(tasks[i].fullPath, cleanDim);
                             updatedAny = true;
                         }
                     }
@@ -2738,7 +3072,9 @@ void FileListView::StartThumbnailLoader() {
 
             DWORD now = GetTickCount();
             if (updatedAny && (now - lastNotify >= 80 || i == tasks.size() - 1)) {
-                PostMessageW(hwnd, WM_NOTIFY_THUMBNAIL_BATCH, (WPARAM)curGen, 0);
+                if (thumbGen->load() == curGen && IsWindow(hwnd)) {
+                    PostMessageW(hwnd, WM_NOTIFY_THUMBNAIL_BATCH, (WPARAM)curGen, 0);
+                }
                 lastNotify = now;
                 updatedAny = false;
             }
@@ -3619,9 +3955,10 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
             pThis->GoUp();
             return 0;
         }
-        if (pThis && (pThis->m_viewMode == 1 || pThis->m_viewMode == 2 || pThis->m_viewMode == 3)) {
-            if (wParam == VK_UP || wParam == VK_DOWN || wParam == VK_LEFT || wParam == VK_RIGHT ||
-                wParam == VK_HOME || wParam == VK_END || wParam == VK_PRIOR || wParam == VK_NEXT) {
+        if (pThis && (wParam == VK_UP || wParam == VK_DOWN || wParam == VK_LEFT || wParam == VK_RIGHT ||
+            wParam == VK_HOME || wParam == VK_END || wParam == VK_PRIOR || wParam == VK_NEXT)) {
+            pThis->ScheduleViewportRefresh();
+            if (pThis->m_viewMode == 1 || pThis->m_viewMode == 2 || pThis->m_viewMode == 3) {
                 int oldFocus = ListView_GetNextItem(hwnd, -1, LVNI_FOCUSED);
                 LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
                 int newFocus = ListView_GetNextItem(hwnd, -1, LVNI_FOCUSED);
@@ -3666,7 +4003,23 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         }
         break;
     }
+    case WM_VSCROLL:
+    case WM_HSCROLL:
+    case WM_MOUSEWHEEL: {
+        if (pThis) {
+            pThis->ScheduleViewportRefresh();
+        }
+        break;
+    }
     case WM_TIMER: {
+        if (wParam == 708) {
+            KillTimer(hwnd, 708);
+            if (pThis) {
+                pThis->StartThumbnailLoader();
+                pThis->StartCustomIconLoader();
+            }
+            return 0;
+        }
         if (wParam == 706) {
             KillTimer(hwnd, 706);
             if (pThis && pThis->m_isNavLoading) {
@@ -3681,6 +4034,16 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                 int itemToRename = pThis->m_renameTargetItem;
                 pThis->m_renameTargetItem = -1;
                 ListView_EditLabel(pThis->m_hwnd, itemToRename);
+            }
+            return 0;
+        }
+        if (wParam == 707) {
+            KillTimer(hwnd, 707);
+            if (pThis) {
+                pThis->m_searchFlushPending = false;
+                ListView_SetItemCountEx(pThis->m_hwnd, (int)pThis->m_filteredIndices.size(), LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+                InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
+                pThis->NotifyStatus();
             }
             return 0;
         }
@@ -3706,18 +4069,33 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         return 0;
     case FileListView::WM_SEARCH_BATCH: {
         auto* pBatch = (std::vector<NeoShellItem>*)lParam;
+        int searchGen = (int)wParam;
         if (pBatch) {
-            for (auto& item : *pBatch) {
-                pThis->m_allItems.push_back(std::move(item));
+            if (pThis && searchGen == pThis->m_searchGeneration) {
+                size_t startIdx = pThis->m_allItems.size();
+                pThis->m_allItems.reserve(startIdx + pBatch->size());
+                pThis->m_filteredIndices.reserve(pThis->m_filteredIndices.size() + pBatch->size());
+                for (auto& item : *pBatch) {
+                    pThis->m_allItems.push_back(std::move(item));
+                    pThis->m_filteredIndices.push_back((int)startIdx++);
+                }
+                if (!pThis->m_searchFlushPending) {
+                    pThis->m_searchFlushPending = true;
+                    SetTimer(hwnd, 707, 80, nullptr);
+                }
             }
             delete pBatch;
-            pThis->ApplyFilter();
         }
         return 0;
     }
     case FileListView::WM_SEARCH_COMPLETE: {
-        pThis->SortItems();
-        pThis->ApplyFilter();
+        int searchGen = (int)wParam;
+        if (pThis && searchGen == pThis->m_searchGeneration) {
+            KillTimer(hwnd, 707);
+            pThis->m_searchFlushPending = false;
+            pThis->SortItems();
+            pThis->ApplyFilter();
+        }
         return 0;
     }
     case FileListView::WM_ASYNC_NAV_COMPLETE: {
@@ -3778,14 +4156,14 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
     }
     case FileListView::WM_REFRESH_ICONS: {
         int gen = (int)wParam;
-        if (gen == pThis->m_iconNavGeneration.load()) {
+        if (pThis && pThis->m_iconNavGeneration && gen == pThis->m_iconNavGeneration->load()) {
             InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
         }
         return 0;
     }
     case FileListView::WM_NOTIFY_THUMBNAIL_BATCH: {
         int gen = (int)wParam;
-        if (gen == pThis->m_thumbNavGeneration.load()) {
+        if (pThis && pThis->m_thumbNavGeneration && gen == pThis->m_thumbNavGeneration->load()) {
             InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
         }
         return 0;
@@ -3854,7 +4232,11 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 } else if (item.isFolder && !item.isSizeCalculated) {
                                     buf[0] = L'\0';
                                 } else {
-                                    StringCchCopyW(buf, MAX_PATH * 2, Util::FormatBytes(item.size).c_str());
+                                    if (!item.cachedSizeValid) {
+                                        item.cachedSizeText = Util::FormatBytes(item.size);
+                                        item.cachedSizeValid = true;
+                                    }
+                                    StringCchCopyW(buf, MAX_PATH * 2, item.cachedSizeText.c_str());
                                 }
                             } else {
                                 StringCchCopyW(buf, MAX_PATH * 2, item.name.c_str());
@@ -3868,7 +4250,11 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                     StringCchCopyW(buf, MAX_PATH * 2, item.name.c_str());
                                     break;
                                 case ColumnId::DateModified:
-                                    StringCchCopyW(buf, MAX_PATH * 2, Util::FormatFileTime(item.modifiedTime).c_str());
+                                    if (!item.cachedDateModValid) {
+                                        item.cachedDateModText = Util::FormatFileTime(item.modifiedTime);
+                                        item.cachedDateModValid = true;
+                                    }
+                                    StringCchCopyW(buf, MAX_PATH * 2, item.cachedDateModText.c_str());
                                     break;
                                 case ColumnId::Type:
                                     StringCchCopyW(buf, MAX_PATH * 2, item.typeName.c_str());
@@ -3884,14 +4270,26 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                     } else if (item.isFolder && !item.isSizeCalculated) {
                                         buf[0] = L'\0';
                                     } else {
-                                        StringCchCopyW(buf, MAX_PATH * 2, Util::FormatBytes(item.size).c_str());
+                                        if (!item.cachedSizeValid) {
+                                            item.cachedSizeText = Util::FormatBytes(item.size);
+                                            item.cachedSizeValid = true;
+                                        }
+                                        StringCchCopyW(buf, MAX_PATH * 2, item.cachedSizeText.c_str());
                                     }
                                     break;
                                 case ColumnId::DateCreated:
-                                    StringCchCopyW(buf, MAX_PATH * 2, Util::FormatFileTime(item.createdTime).c_str());
+                                    if (!item.cachedDateCreValid) {
+                                        item.cachedDateCreText = Util::FormatFileTime(item.createdTime);
+                                        item.cachedDateCreValid = true;
+                                    }
+                                    StringCchCopyW(buf, MAX_PATH * 2, item.cachedDateCreText.c_str());
                                     break;
                                 case ColumnId::Attributes:
-                                    StringCchCopyW(buf, MAX_PATH * 2, Util::FormatAttributes(item.attributes).c_str());
+                                    if (!item.cachedAttrValid) {
+                                        item.cachedAttrText = Util::FormatAttributes(item.attributes);
+                                        item.cachedAttrValid = true;
+                                    }
+                                    StringCchCopyW(buf, MAX_PATH * 2, item.cachedAttrText.c_str());
                                     break;
                                 case ColumnId::Authors:
                                     StringCchCopyW(buf, MAX_PATH * 2, item.authors.c_str());
@@ -4120,9 +4518,9 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 int iconY = rcItem.top + (rcItem.bottom - rcItem.top - iconSize) / 2;
                                 RECT rcIcon = { iconX, iconY, iconX + iconSize, iconY + iconSize };
 
-                                HBITMAP hThumb = pThis->GetThumbnail(item.fullPath);
-                                if (hThumb) {
-                                    DrawThumbnail(hdc, rcIcon, hThumb, isSelected, isHot, pThis->m_hwnd);
+                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime);
+                                if (sharedThumb && sharedThumb->hbmp) {
+                                    DrawThumbnail(hdc, rcIcon, sharedThumb->hbmp, sharedThumb->hasAlpha, isSelected, isHot, pThis->m_hwnd);
                                 } else {
                                     int customIcon = ShellUtils::GetCustomPathIcon(item.fullPath);
                                     int iconIdx = (customIcon >= 0) ? customIcon : item.iconIndex;
@@ -4310,9 +4708,9 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 }
 
                                 // 4. Draw thumbnail or system icon
-                                HBITMAP hThumb = pThis->GetThumbnail(item.fullPath);
-                                if (hThumb) {
-                                    DrawThumbnail(hdc, rcIcon, hThumb, isSelected, isHot, pThis->m_hwnd);
+                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime);
+                                if (sharedThumb && sharedThumb->hbmp) {
+                                    DrawThumbnail(hdc, rcIcon, sharedThumb->hbmp, sharedThumb->hasAlpha, isSelected, isHot, pThis->m_hwnd);
                                 } else {
                                     int customIcon = ShellUtils::GetCustomPathIcon(item.fullPath);
                                     int iconIdx = (customIcon >= 0) ? customIcon : item.iconIndex;
@@ -4535,11 +4933,11 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                             int idx = pThis->m_filteredIndices[row];
                             if (idx >= 0 && idx < (int)pThis->m_allItems.size()) {
                                 const auto& item = pThis->m_allItems[idx];
-                                HBITMAP hThumb = pThis->GetThumbnail(item.fullPath);
-                                if (hThumb) {
+                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime);
+                                if (sharedThumb && sharedThumb->hbmp) {
                                     RECT rcIcon = { 0 };
                                     if (ListView_GetItemRect(pThis->m_hwnd, row, &rcIcon, LVIR_ICON)) {
-                                        DrawThumbnail(pcd->nmcd.hdc, rcIcon, hThumb, isSelected, isHot, pThis->m_hwnd);
+                                        DrawThumbnail(pcd->nmcd.hdc, rcIcon, sharedThumb->hbmp, sharedThumb->hasAlpha, isSelected, isHot, pThis->m_hwnd);
                                     }
                                 }
                             }
@@ -4765,19 +5163,34 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
         break;
     case FileListView::WM_SEARCH_BATCH: {
         auto* pBatch = (std::vector<NeoShellItem>*)lParam;
+        int searchGen = (int)wParam;
         if (pBatch) {
-            for (auto& item : *pBatch) {
-                pThis->m_allItems.push_back(std::move(item));
+            if (pThis && searchGen == pThis->m_searchGeneration) {
+                size_t startIdx = pThis->m_allItems.size();
+                pThis->m_allItems.reserve(startIdx + pBatch->size());
+                pThis->m_filteredIndices.reserve(pThis->m_filteredIndices.size() + pBatch->size());
+                for (auto& item : *pBatch) {
+                    pThis->m_allItems.push_back(std::move(item));
+                    pThis->m_filteredIndices.push_back((int)startIdx++);
+                }
+                if (!pThis->m_searchFlushPending) {
+                    pThis->m_searchFlushPending = true;
+                    SetTimer(pThis->m_hwnd, 707, 80, nullptr);
+                }
             }
             delete pBatch;
-            pThis->ApplyFilter();
         }
         return 0;
     }
 
     case FileListView::WM_SEARCH_COMPLETE: {
-        pThis->SortItems();
-        pThis->ApplyFilter();
+        int searchGen = (int)wParam;
+        if (pThis && searchGen == pThis->m_searchGeneration) {
+            KillTimer(pThis->m_hwnd, 707);
+            pThis->m_searchFlushPending = false;
+            pThis->SortItems();
+            pThis->ApplyFilter();
+        }
         return 0;
     }
     case FileListView::WM_ASYNC_NAV_COMPLETE: {
@@ -4838,14 +5251,14 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
     }
     case FileListView::WM_REFRESH_ICONS: {
         int gen = (int)wParam;
-        if (gen == pThis->m_iconNavGeneration.load()) {
+        if (pThis && pThis->m_iconNavGeneration && gen == pThis->m_iconNavGeneration->load()) {
             InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
         }
         return 0;
     }
     case FileListView::WM_NOTIFY_THUMBNAIL_BATCH: {
         int gen = (int)wParam;
-        if (gen == pThis->m_thumbNavGeneration.load()) {
+        if (pThis && pThis->m_thumbNavGeneration && gen == pThis->m_thumbNavGeneration->load()) {
             InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
         }
         return 0;

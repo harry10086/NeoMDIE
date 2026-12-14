@@ -9,6 +9,14 @@
 
 class FileListView {
 public:
+  struct SharedThumbBitmap {
+    HBITMAP hbmp = nullptr;
+    bool hasAlpha = false;
+    ~SharedThumbBitmap() {
+      if (hbmp) DeleteObject(hbmp);
+    }
+  };
+
   FileListView();
   ~FileListView();
 
@@ -196,8 +204,11 @@ private:
   GestureEngine m_gesture;
 
   int m_viewMode = 0;
-  std::atomic<bool> m_searchCancelled{false};
+  std::shared_ptr<std::atomic<bool>> m_searchCancelToken;
+  int m_searchGeneration = 0;
+  bool m_searchFlushPending = false;
   std::thread m_searchThread;
+  void CancelSearch();
 
   struct AsyncNavResult {
     int generation = 0;
@@ -210,20 +221,19 @@ private:
   bool m_isNavLoading = false;
   bool m_showNavLoadingCard = false;
 
-  std::atomic<int> m_iconNavGeneration{0};
+  std::shared_ptr<std::atomic<int>> m_iconNavGeneration = std::make_shared<std::atomic<int>>(0);
   std::thread m_iconThread;
   void StartCustomIconLoader();
   void CancelCustomIconLoader();
 
-  std::atomic<int> m_thumbNavGeneration{0};
+  std::shared_ptr<std::atomic<int>> m_thumbNavGeneration = std::make_shared<std::atomic<int>>(0);
   std::thread m_thumbThread;
-  std::mutex m_thumbMutex;
-  std::unordered_map<std::wstring, HBITMAP> m_thumbnailMap;
-  std::unordered_map<std::wstring, std::wstring> m_dimensionsMap;
+  void GetVisibleRowRange(int& outFirst, int& outLast) const;
+  void ScheduleViewportRefresh();
   void StartThumbnailLoader();
   void CancelThumbnailLoader();
   void ClearThumbnails();
-  HBITMAP GetThumbnail(const std::wstring& path);
+  std::shared_ptr<SharedThumbBitmap> GetThumbnail(const std::wstring& path, FILETIME modTime);
   std::wstring GetDimensions(const std::wstring& path);
 
   static const UINT WM_NOTIFY_DIR_CHANGED = WM_APP + 101;

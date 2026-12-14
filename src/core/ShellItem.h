@@ -18,6 +18,15 @@ struct NeoShellItem {
     bool         isDrive = false;
     bool         isSizeCalculated = false;
 
+    mutable std::wstring cachedSizeText;
+    mutable std::wstring cachedDateModText;
+    mutable std::wstring cachedDateCreText;
+    mutable std::wstring cachedAttrText;
+    mutable bool         cachedSizeValid = false;
+    mutable bool         cachedDateModValid = false;
+    mutable bool         cachedDateCreValid = false;
+    mutable bool         cachedAttrValid = false;
+
     bool MatchesFilter(const std::wstring& query) const;
 };
 
