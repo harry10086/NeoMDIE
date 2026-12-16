@@ -3858,6 +3858,11 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
     }
     case WM_SYSKEYDOWN:
     case WM_KEYDOWN: {
+        // Ignore bare Ctrl/Shift keydown (and key auto-repeat) so SysListView32 does not
+        // repeatedly dismiss the InfoTip tooltip while holding Ctrl/Shift to multi-select.
+        if (msg == WM_KEYDOWN && (wParam == VK_CONTROL || wParam == VK_SHIFT)) {
+            return 0;
+        }
         bool ctrl = (GetKeyState(VK_CONTROL) < 0);
         bool shift = (GetKeyState(VK_SHIFT) < 0);
         bool alt = (GetKeyState(VK_MENU) < 0);
@@ -4468,6 +4473,14 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
 
             case LVN_GETINFOTIPW: {
                 NMLVGETINFOTIPW* pGit = (NMLVGETINFOTIPW*)lParam;
+                // Suppress InfoTip while holding Ctrl/Shift for multi-selection so tooltips
+                // neither flash (dismissed by Windows' tooltip key-repeat hook) nor obscure adjacent items.
+                if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0) {
+                    if (pGit && pGit->pszText && pGit->cchTextMax > 0) {
+                        pGit->pszText[0] = L'\0';
+                    }
+                    return 0;
+                }
                 if (pGit && pGit->iItem >= 0 && pGit->iItem < (int)pThis->m_filteredIndices.size()) {
                     int idx = pThis->m_filteredIndices[pGit->iItem];
                     if (idx >= 0 && idx < (int)pThis->m_allItems.size()) {
