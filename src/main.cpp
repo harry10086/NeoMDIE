@@ -14,6 +14,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         pfnSetDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    // Clean up leftover .old backup from a previous in-app self-update
+    {
+        wchar_t selfPath[MAX_PATH] = { 0 };
+        if (GetModuleFileNameW(nullptr, selfPath, MAX_PATH) > 0) {
+            std::wstring oldBak = std::wstring(selfPath) + L".old";
+            DeleteFileW(oldBak.c_str());
+        }
+    }
+
     // 2. Initialize OLE / COM
     HRESULT hr = OleInitialize(nullptr);
     if (FAILED(hr)) return 1;

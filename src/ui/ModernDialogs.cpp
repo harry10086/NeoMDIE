@@ -25,6 +25,8 @@ static const wchar_t* ABOUT_CLASS = L"NeoMDIE_AboutDialog";
 static const wchar_t* UPDATE_CLASS = L"NeoMDIE_UpdateDialog";
 
 static const UINT WM_UPDATE_CHECK_DONE = WM_APP + 101;
+static const UINT WM_UPDATE_DL_PROGRESS = WM_APP + 102;
+static const UINT WM_UPDATE_DL_DONE = WM_APP + 103;
 
 // Helper: Draw modern rounded button (supports Primary Accent style or Secondary Surface style)
 static void DrawModernButton(LPDRAWITEMSTRUCT pdis, HWND hwndDlg, bool isPrimary) {
@@ -340,6 +342,7 @@ enum class UpdateCheckStatus {
     Checking,
     UpToDate,
     UpdateAvailable,
+    Downloading,
     Error
 };
 
@@ -347,22 +350,70 @@ struct UpdateCheckResult {
     UpdateCheckStatus status = UpdateCheckStatus::Error;
     std::wstring tagName;
     std::wstring htmlUrl = RELEASES_URL;
+    std::wstring downloadUrl;
+    std::wstring errorMsg;
+};
+
+struct UpdateDownloadProgress {
+    int percent = -1;
+    uint64_t downloaded = 0;
+    uint64_t total = 0;
+};
+
+struct UpdateDownloadResult {
+    bool success = false;
+    bool cancelled = false;
+    std::wstring tempExePath;
     std::wstring errorMsg;
 };
 
 struct UpdateDialogState {
     HWND hwndParent = nullptr;
     bool isAutoPrompt = false;
+    bool isDownloadError = false;
     UpdateCheckStatus status = UpdateCheckStatus::Checking;
     std::wstring tagName;
     std::wstring htmlUrl = RELEASES_URL;
+    std::wstring downloadUrl;
     std::wstring detailMsg;
+    int dlPercent = -1;
+    uint64_t dlBytes = 0;
+    uint64_t dlTotalBytes = 0;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<std::atomic<bool>> cancelDownload = std::make_shared<std::atomic<bool>>(false);
 
     HWND hBtnPrimary = nullptr;
     HWND hBtnSecondary = nullptr;
     HWND hBtnSkip = nullptr;
 };
+
+static std::wstring BuildDefaultExeDownloadUrl(const std::wstring& tagName) {
+    if (tagName.empty()) return L"";
+    return L"https://github.com/harry10086/NeoMDIE/releases/download/" + tagName + L"/NeoMDIE.exe";
+}
+
+static std::string ExtractExeDownloadUrlFromJson(const std::string& json) {
+    const std::string key = "\"browser_download_url\":";
+    size_t pos = 0;
+    while ((pos = json.find(key, pos)) != std::string::npos) {
+        size_t start = json.find('"', pos + key.size());
+        if (start == std::string::npos) break;
+        size_t end = json.find('"', start + 1);
+        if (end == std::string::npos) break;
+        std::string url = json.substr(start + 1, end - start - 1);
+        std::string lower = url;
+        for (char& c : lower) {
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        }
+        const std::string suffix = "/neomdie.exe";
+        if (lower.size() >= suffix.size() &&
+            lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            return url;
+        }
+        pos = end + 1;
+    }
+    return "";
+}
 
 static bool ParseSemVer(const std::wstring& tag, int& maj, int& min, int& pat) {
     maj = min = pat = 0;
@@ -486,6 +537,10 @@ static UpdateCheckResult QueryLatestReleaseFromGitHub(const std::wstring& errIni
 
             res.tagName = Util::Utf8ToWide(tagName);
             res.htmlUrl = Util::Utf8ToWide(htmlUrl);
+            std::string exeUrl = ExtractExeDownloadUrlFromJson(json);
+            if (!exeUrl.empty()) {
+                res.downloadUrl = Util::Utf8ToWide(exeUrl);
+            }
         }
         InternetCloseHandle(hUrl);
     }
@@ -493,6 +548,9 @@ static UpdateCheckResult QueryLatestReleaseFromGitHub(const std::wstring& errIni
     // Fallback: if GitHub API is rate-limited (403/429) or failed, resolve via github.com/releases/latest redirect
     if (res.tagName.empty()) {
         QueryLatestReleaseViaRedirect(hInternet, res.tagName, res.htmlUrl);
+    }
+    if (res.downloadUrl.empty() && !res.tagName.empty()) {
+        res.downloadUrl = BuildDefaultExeDownloadUrl(res.tagName);
     }
     InternetCloseHandle(hInternet);
 
@@ -528,6 +586,246 @@ static void StartAsyncUpdateCheck(HWND hwndDlg, std::shared_ptr<std::atomic<bool
     }).detach();
 }
 
+static bool VerifyDownloadedPE(const std::wstring& filePath) {
+    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fileSize = { 0 };
+    bool ok = false;
+    if (GetFileSizeEx(hFile, &fileSize) && fileSize.QuadPart >= 200 * 1024 && fileSize.QuadPart <= 100 * 1024 * 1024) {
+        IMAGE_DOS_HEADER dosHdr = { 0 };
+        DWORD bytesRead = 0;
+        if (ReadFile(hFile, &dosHdr, sizeof(dosHdr), &bytesRead, nullptr) &&
+            bytesRead == sizeof(dosHdr) &&
+            dosHdr.e_magic == IMAGE_DOS_SIGNATURE &&
+            dosHdr.e_lfanew >= (LONG)sizeof(IMAGE_DOS_HEADER) &&
+            (LONGLONG)dosHdr.e_lfanew + 4 <= fileSize.QuadPart) {
+            LARGE_INTEGER pos = { 0 };
+            pos.QuadPart = dosHdr.e_lfanew;
+            DWORD peSig = 0;
+            if (SetFilePointerEx(hFile, pos, nullptr, FILE_BEGIN) &&
+                ReadFile(hFile, &peSig, sizeof(peSig), &bytesRead, nullptr) &&
+                bytesRead == sizeof(peSig) &&
+                peSig == IMAGE_NT_SIGNATURE) {
+                ok = true;
+            }
+        }
+    }
+    CloseHandle(hFile);
+    return ok;
+}
+
+static std::wstring EscapePowerShellSingleQuoted(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 8);
+    for (wchar_t ch : s) {
+        if (ch == L'\'') out += L"''";
+        else out += ch;
+    }
+    return out;
+}
+
+static bool ApplyUpdateAndTriggerRestart(const std::wstring& tempExePath, std::wstring& outErr) {
+    auto& i18n = I18n::Get();
+    wchar_t curExeBuf[MAX_PATH] = { 0 };
+    if (GetModuleFileNameW(nullptr, curExeBuf, MAX_PATH) == 0) {
+        outErr = i18n.Pick(L"无法获取当前程序路径。", L"無法取得目前程式路徑。", L"Failed to resolve current executable path.", L"実行ファイルのパスを取得できませんでした。");
+        return false;
+    }
+    std::wstring curExe(curExeBuf);
+    std::wstring oldExe = curExe + L".old";
+
+    DeleteFileW(oldExe.c_str());
+    if (!MoveFileExW(curExe.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        outErr = i18n.Pick(L"无法替换当前程序文件，请确认程序目录具有写入权限。", L"無法取代目前程式檔案，請確認程式目錄具有寫入權限。", L"Cannot replace current executable. Check write permissions.", L"現在の実行ファイルを置換できません。書き込み権限を確認してください。");
+        return false;
+    }
+
+    if (!MoveFileExW(tempExePath.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        // Roll back immediately so user never loses NeoMDIE.exe
+        MoveFileExW(oldExe.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        outErr = i18n.Pick(L"写入新版本文件失败，已自动回滚旧版本。", L"寫入新版本檔案失敗，已自動還原舊版本。", L"Failed to install new executable; rolled back safely.", L"新バージョンの配置に失敗しました。旧バージョンに戻しました。");
+        return false;
+    }
+
+    // Launch a silent helper to wait for this PID to exit, delete .old, and launch the updated NeoMDIE.exe
+    DWORD pid = GetCurrentProcessId();
+    std::wstring psScript = L"Wait-Process -Id " + std::to_wstring(pid) +
+                            L" -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; "
+                            L"Remove-Item -LiteralPath '" + EscapePowerShellSingleQuoted(oldExe) +
+                            L"' -Force -ErrorAction SilentlyContinue; "
+                            L"Start-Process -FilePath '" + EscapePowerShellSingleQuoted(curExe) + L"'";
+    std::wstring cmdLine = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + psScript + L"\"";
+
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = { 0 };
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+
+    // Fallback: directly start the new exe if PowerShell is unavailable
+    ShellExecuteW(nullptr, L"open", curExe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return true;
+}
+
+static void StartAsyncUpdateDownload(HWND hwndDlg,
+                                     const std::wstring& downloadUrl,
+                                     std::shared_ptr<std::atomic<bool>> alive,
+                                     std::shared_ptr<std::atomic<bool>> cancelToken) {
+    auto& i18n = I18n::Get();
+    std::wstring errNoWrite = i18n.Pick(
+        L"程序目录无写入权限，无法自动覆盖更新，请手动下载。",
+        L"程式目錄無寫入權限，無法自動覆蓋更新，請手動下載。",
+        L"No write permission in app directory. Please download manually.",
+        L"アプリ フォルダーに書き込み権限がありません。手動でダウンロードしてください。");
+    std::wstring errNet = i18n.Pick(
+        L"下载更新失败，请检查网络后重试或前往 Releases 手动下载。",
+        L"下載更新失敗，請檢查網路後重試或前往 Releases 手動下載。",
+        L"Download failed. Retry or open Releases to download manually.",
+        L"ダウンロードに失敗しました。再試行するか Releases から手動取得してください。");
+    std::wstring errInvalid = i18n.Pick(
+        L"下载的文件校验失败，已自动丢弃，请重试或手动下载。",
+        L"下載的檔案驗證失敗，已自動丟棄，請重試或手動下載。",
+        L"Downloaded file failed integrity check. Please retry or download manually.",
+        L"ダウンロードしたファイルの検証に失敗しました。再試行してください。");
+
+    std::thread([hwndDlg, downloadUrl, alive, cancelToken, errNoWrite, errNet, errInvalid]() {
+        auto* pDone = new UpdateDownloadResult();
+
+        wchar_t curExeBuf[MAX_PATH] = { 0 };
+        if (GetModuleFileNameW(nullptr, curExeBuf, MAX_PATH) == 0) {
+            pDone->errorMsg = errNoWrite;
+            if (alive->load() && IsWindow(hwndDlg)) {
+                PostMessageW(hwndDlg, WM_UPDATE_DL_DONE, 0, (LPARAM)pDone);
+            } else {
+                delete pDone;
+            }
+            return;
+        }
+        std::wstring tempPath = std::wstring(curExeBuf) + L".update";
+        DeleteFileW(tempPath.c_str());
+
+        HANDLE hFile = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) {
+            pDone->errorMsg = errNoWrite;
+            if (alive->load() && IsWindow(hwndDlg)) {
+                PostMessageW(hwndDlg, WM_UPDATE_DL_DONE, 0, (LPARAM)pDone);
+            } else {
+                delete pDone;
+            }
+            return;
+        }
+
+        HINTERNET hInternet = InternetOpenW(L"NeoMDIE-Updater", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+        if (!hInternet) {
+            CloseHandle(hFile);
+            DeleteFileW(tempPath.c_str());
+            pDone->errorMsg = errNet;
+            if (alive->load() && IsWindow(hwndDlg)) {
+                PostMessageW(hwndDlg, WM_UPDATE_DL_DONE, 0, (LPARAM)pDone);
+            } else {
+                delete pDone;
+            }
+            return;
+        }
+
+        DWORD timeoutMs = 15000;
+        InternetSetOptionW(hInternet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+        InternetSetOptionW(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+
+        DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE;
+        HINTERNET hUrl = InternetOpenUrlW(hInternet, downloadUrl.c_str(),
+            L"User-Agent: NeoMDIE-Updater\r\n", (DWORD)-1, flags, 0);
+        bool downloadOk = false;
+        if (hUrl) {
+            DWORD statusCode = 0;
+            DWORD statusLen = sizeof(statusCode);
+            HttpQueryInfoW(hUrl, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &statusCode, &statusLen, nullptr);
+            if (statusCode == 200) {
+                uint64_t totalBytes = 0;
+                wchar_t lenBuf[64] = { 0 };
+                DWORD lenBufSize = sizeof(lenBuf);
+                if (HttpQueryInfoW(hUrl, HTTP_QUERY_CONTENT_LENGTH, lenBuf, &lenBufSize, nullptr)) {
+                    totalBytes = _wcstoui64(lenBuf, nullptr, 10);
+                }
+
+                std::vector<char> chunk(32768);
+                uint64_t downloaded = 0;
+                ULONGLONG lastUiTick = 0;
+                bool writeErr = false;
+
+                while (!cancelToken->load()) {
+                    DWORD bytesRead = 0;
+                    if (!InternetReadFile(hUrl, chunk.data(), (DWORD)chunk.size(), &bytesRead)) {
+                        writeErr = true;
+                        break;
+                    }
+                    if (bytesRead == 0) {
+                        downloadOk = true;
+                        break;
+                    }
+                    DWORD written = 0;
+                    if (!WriteFile(hFile, chunk.data(), bytesRead, &written, nullptr) || written != bytesRead) {
+                        writeErr = true;
+                        break;
+                    }
+                    downloaded += bytesRead;
+
+                    ULONGLONG now = GetTickCount64();
+                    if (now - lastUiTick >= 80 || (totalBytes > 0 && downloaded >= totalBytes)) {
+                        lastUiTick = now;
+                        if (alive->load() && IsWindow(hwndDlg)) {
+                            auto* prog = new UpdateDownloadProgress();
+                            prog->downloaded = downloaded;
+                            prog->total = totalBytes;
+                            prog->percent = (totalBytes > 0) ? (int)((downloaded * 100) / totalBytes) : -1;
+                            if (prog->percent > 100) prog->percent = 100;
+                            if (!PostMessageW(hwndDlg, WM_UPDATE_DL_PROGRESS, 0, (LPARAM)prog)) {
+                                delete prog;
+                            }
+                        }
+                    }
+                }
+                if (writeErr) downloadOk = false;
+            }
+            InternetCloseHandle(hUrl);
+        }
+        InternetCloseHandle(hInternet);
+        CloseHandle(hFile);
+
+        if (cancelToken->load()) {
+            DeleteFileW(tempPath.c_str());
+            pDone->cancelled = true;
+        } else if (!downloadOk) {
+            DeleteFileW(tempPath.c_str());
+            pDone->errorMsg = errNet;
+        } else if (!VerifyDownloadedPE(tempPath)) {
+            DeleteFileW(tempPath.c_str());
+            pDone->errorMsg = errInvalid;
+        } else {
+            pDone->success = true;
+            pDone->tempExePath = tempPath;
+        }
+
+        if (alive->load() && IsWindow(hwndDlg)) {
+            if (!PostMessageW(hwndDlg, WM_UPDATE_DL_DONE, 0, (LPARAM)pDone)) {
+                delete pDone;
+            }
+        } else {
+            if (!pDone->tempExePath.empty()) {
+                DeleteFileW(pDone->tempExePath.c_str());
+            }
+            delete pDone;
+        }
+    }).detach();
+}
+
 static void LayoutUpdateButtons(HWND hwnd, UpdateDialogState* st) {
     if (!st) return;
     auto& i18n = I18n::Get();
@@ -546,6 +844,12 @@ static void LayoutUpdateButtons(HWND hwnd, UpdateDialogState* st) {
     if (st->status == UpdateCheckStatus::Checking) {
         ShowWindow(st->hBtnSecondary, SW_HIDE);
         ShowWindow(st->hBtnPrimary, SW_HIDE);
+    } else if (st->status == UpdateCheckStatus::Downloading) {
+        ShowWindow(st->hBtnPrimary, SW_HIDE);
+        ShowWindow(st->hBtnSecondary, SW_SHOW);
+        int btnW = Theme::Get().Scale(116, hwnd);
+        SetWindowTextW(st->hBtnSecondary, i18n.Pick(L"取消下载", L"取消下載", L"Cancel", L"キャンセル"));
+        MoveWindow(st->hBtnSecondary, (cw - btnW) / 2, btnY, btnW, btnH, TRUE);
     } else if (st->status == UpdateCheckStatus::UpToDate) {
         ShowWindow(st->hBtnPrimary, SW_HIDE);
         ShowWindow(st->hBtnSecondary, SW_SHOW);
@@ -559,29 +863,35 @@ static void LayoutUpdateButtons(HWND hwnd, UpdateDialogState* st) {
             ShowWindow(st->hBtnPrimary, SW_SHOW);
             int wSkip = Theme::Get().Scale(116, hwnd);
             int wLater = Theme::Get().Scale(102, hwnd);
-            int wDown = Theme::Get().Scale(112, hwnd);
+            int wDown = Theme::Get().Scale(116, hwnd);
             int totalW = wSkip + gap + wLater + gap + wDown;
             int startX = (cw - totalW) / 2;
             SetWindowTextW(st->hBtnSkip, i18n.Pick(L"跳过此版本", L"略過此版本", L"Skip Version", L"スキップ"));
             SetWindowTextW(st->hBtnSecondary, i18n.Pick(L"稍后提醒", L"稍後提醒", L"Remind Later", L"後で通知"));
-            SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"前往下载", L"前往下載", L"Download", L"ダウンロード"));
+            SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"立即更新", L"立即更新", L"Update Now", L"今すぐ更新"));
             MoveWindow(st->hBtnSkip, startX, btnY, wSkip, btnH, TRUE);
             MoveWindow(st->hBtnSecondary, startX + wSkip + gap, btnY, wLater, btnH, TRUE);
             MoveWindow(st->hBtnPrimary, startX + wSkip + gap + wLater + gap, btnY, wDown, btnH, TRUE);
         } else {
-            ShowWindow(st->hBtnSecondary, SW_HIDE);
+            ShowWindow(st->hBtnSecondary, SW_SHOW);
             ShowWindow(st->hBtnPrimary, SW_SHOW);
-            int btnW = Theme::Get().Scale(136, hwnd);
-            SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"前往下载", L"前往下載", L"Download", L"ダウンロード"));
-            MoveWindow(st->hBtnPrimary, (cw - btnW) / 2, btnY, btnW, btnH, TRUE);
+            int w1 = Theme::Get().Scale(128, hwnd);
+            int w2 = Theme::Get().Scale(128, hwnd);
+            int startX = (cw - (w1 + gap + w2)) / 2;
+            SetWindowTextW(st->hBtnSecondary, i18n.Pick(L"打开 Releases", L"開啟 Releases", L"Open Releases", L"Releases を開く"));
+            MoveWindow(st->hBtnSecondary, startX, btnY, w1, btnH, TRUE);
+            SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"立即更新", L"立即更新", L"Update Now", L"今すぐ更新"));
+            MoveWindow(st->hBtnPrimary, startX + w1 + gap, btnY, w2, btnH, TRUE);
         }
     } else { // Error: centered pair [Retry] [Open Releases]
         ShowWindow(st->hBtnSecondary, SW_SHOW);
         ShowWindow(st->hBtnPrimary, SW_SHOW);
-        int w1 = Theme::Get().Scale(96, hwnd);
+        int w1 = Theme::Get().Scale(108, hwnd);
         int w2 = Theme::Get().Scale(132, hwnd);
         int startX = (cw - (w1 + gap + w2)) / 2;
-        SetWindowTextW(st->hBtnSecondary, i18n.Pick(L"重试", L"重試", L"Retry", L"再試行"));
+        SetWindowTextW(st->hBtnSecondary, st->isDownloadError
+            ? i18n.Pick(L"重试更新", L"重試更新", L"Retry Update", L"再試行")
+            : i18n.Pick(L"重试", L"重試", L"Retry", L"再試行"));
         MoveWindow(st->hBtnSecondary, startX, btnY, w1, btnH, TRUE);
         SetWindowTextW(st->hBtnPrimary, i18n.Pick(L"打开 Releases", L"開啟 Releases", L"Open Releases", L"Releases を開く"));
         MoveWindow(st->hBtnPrimary, startX + w1 + gap, btnY, w2, btnH, TRUE);
@@ -614,14 +924,64 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_UPDATE_CHECK_DONE: {
         UpdateCheckResult* pRes = (UpdateCheckResult*)lParam;
         if (pRes && st) {
+            st->isDownloadError = false;
             st->status = pRes->status;
             st->tagName = pRes->tagName;
             st->htmlUrl = pRes->htmlUrl.empty() ? RELEASES_URL : pRes->htmlUrl;
+            st->downloadUrl = pRes->downloadUrl.empty() ? BuildDefaultExeDownloadUrl(pRes->tagName) : pRes->downloadUrl;
             st->detailMsg = pRes->errorMsg;
             LayoutUpdateButtons(hwnd, st);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         delete pRes;
+        return 0;
+    }
+    case WM_UPDATE_DL_PROGRESS: {
+        auto* pProg = (UpdateDownloadProgress*)lParam;
+        if (pProg && st && st->status == UpdateCheckStatus::Downloading) {
+            st->dlPercent = pProg->percent;
+            st->dlBytes = pProg->downloaded;
+            st->dlTotalBytes = pProg->total;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        delete pProg;
+        return 0;
+    }
+    case WM_UPDATE_DL_DONE: {
+        auto* pDone = (UpdateDownloadResult*)lParam;
+        if (pDone && st) {
+            if (pDone->cancelled) {
+                st->status = UpdateCheckStatus::UpdateAvailable;
+                st->isDownloadError = false;
+                LayoutUpdateButtons(hwnd, st);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (pDone->success) {
+                std::wstring applyErr;
+                if (ApplyUpdateAndTriggerRestart(pDone->tempExePath, applyErr)) {
+                    HWND hParent = st->hwndParent;
+                    DestroyWindow(hwnd);
+                    if (hParent && IsWindow(hParent)) {
+                        PostMessageW(hParent, WM_COMMAND, ID_FILE_EXIT, 0);
+                    }
+                } else {
+                    DeleteFileW(pDone->tempExePath.c_str());
+                    st->status = UpdateCheckStatus::Error;
+                    st->isDownloadError = true;
+                    st->detailMsg = applyErr;
+                    LayoutUpdateButtons(hwnd, st);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            } else {
+                st->status = UpdateCheckStatus::Error;
+                st->isDownloadError = true;
+                st->detailMsg = pDone->errorMsg;
+                LayoutUpdateButtons(hwnd, st);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (pDone && !pDone->tempExePath.empty()) {
+            DeleteFileW(pDone->tempExePath.c_str());
+        }
+        delete pDone;
         return 0;
     }
     case WM_ERASEBKGND: {
@@ -678,11 +1038,18 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             glyph[0] = (wchar_t)0xE896;
             badgeClr = Theme::Get().ClrAccent();
             heading = std::wstring(i18n.Pick(L"发现新版本: ", L"發現新版本: ", L"New Version Available: ", L"新しいバージョン: ")) + st->tagName;
-            subHeading = i18n.Pick(L"点击“前往下载”即可打开 GitHub 发布页获取最新版", L"點擊「前往下載」即可開啟 GitHub 發佈頁面取得最新版", L"Click Download to open the GitHub Release page", L"「ダウンロード」をクリックして GitHub ページを開きます");
+            subHeading = i18n.Pick(L"点击“立即更新”自动下载并覆盖升级，完成后自动重启", L"點擊「立即更新」自動下載並覆蓋升級，完成後自動重啟", L"Click Update Now to download, replace and restart automatically", L"「今すぐ更新」で自動ダウンロード・置換・再起動します");
+        } else if (curStatus == UpdateCheckStatus::Downloading) {
+            glyph[0] = (wchar_t)0xE896;
+            badgeClr = Theme::Get().ClrAccent();
+            heading = std::wstring(i18n.Pick(L"正在更新至 ", L"正在更新至 ", L"Updating to ", L"更新中: ")) + (st ? st->tagName : L"");
+            subHeading = i18n.Pick(L"正在下载最新版 NeoMDIE.exe，完成后将自动覆盖并重启", L"正在下載最新版 NeoMDIE.exe，完成後將自動覆蓋並重啟", L"Downloading NeoMDIE.exe; app will restart automatically", L"NeoMDIE.exe をダウンロードしています...");
         } else {
             glyph[0] = (wchar_t)0xE7BA;
             badgeClr = RGB(216, 128, 16);
-            heading = i18n.Pick(L"检查更新失败", L"檢查更新失敗", L"Update Check Failed", L"更新の確認に失敗しました");
+            heading = (st && st->isDownloadError)
+                ? i18n.Pick(L"自动更新失败", L"自動更新失敗", L"Auto Update Failed", L"自動更新に失敗しました")
+                : i18n.Pick(L"检查更新失败", L"檢查更新失敗", L"Update Check Failed", L"更新の確認に失敗しました");
             subHeading = (st && !st->detailMsg.empty()) ? st->detailMsg
                        : i18n.Pick(L"无法连接到 GitHub 服务器", L"無法連線至 GitHub 伺服器", L"Unable to connect to GitHub", L"GitHub サーバーに接続できません");
         }
@@ -746,15 +1113,57 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             rowY += rowH;
         };
 
-        drawInfo(i18n.Pick(L"当前版本", L"目前版本", L"Current", L"現在の版"), std::wstring(CURRENT_VERSION) + L" (x64 Release)", Theme::Get().ClrTextPrimary());
-        if (curStatus == UpdateCheckStatus::Checking) {
-            drawInfo(i18n.Pick(L"最新版本", L"最新版本", L"Latest", L"最新版"), i18n.Pick(L"正在查询...", L"正在查詢...", L"Checking...", L"確認中..."), Theme::Get().ClrTextSecondary());
-        } else if (curStatus == UpdateCheckStatus::UpToDate) {
-            drawInfo(i18n.Pick(L"最新版本", L"最新版本", L"Latest", L"最新版"), st->tagName.empty() ? std::wstring(CURRENT_VERSION) : st->tagName, RGB(16, 152, 72));
-        } else if (curStatus == UpdateCheckStatus::UpdateAvailable) {
-            drawInfo(i18n.Pick(L"最新版本", L"最新版本", L"Latest", L"最新版"), st->tagName, Theme::Get().ClrAccent());
+        if (curStatus == UpdateCheckStatus::Downloading && st) {
+            int barMarginX = Theme::Get().Scale(16, hwnd);
+            int barH = Theme::Get().Scale(8, hwnd);
+            int textH = Theme::Get().Scale(22, hwnd);
+            int blockH = textH + Theme::Get().Scale(10, hwnd) + barH;
+            int topY = rcCard.top + (cardBottom - cardTop - blockH) / 2;
+
+            std::wstring progText;
+            if (st->dlTotalBytes > 0) {
+                wchar_t buf[128];
+                StringCchPrintfW(buf, 128, L"%s / %s (%d%%)",
+                    Util::FormatBytes(st->dlBytes).c_str(),
+                    Util::FormatBytes(st->dlTotalBytes).c_str(),
+                    st->dlPercent >= 0 ? st->dlPercent : 0);
+                progText = buf;
+            } else if (st->dlBytes > 0) {
+                progText = std::wstring(i18n.Pick(L"已下载: ", L"已下載: ", L"Downloaded: ", L"ダウンロード済み: ")) + Util::FormatBytes(st->dlBytes);
+            } else {
+                progText = i18n.Pick(L"正在连接下载服务器...", L"正在連線下載伺服器...", L"Connecting to download server...", L"ダウンロード サーバーに接続中...");
+            }
+
+            SelectObject(memDC, hUiFont);
+            SetTextColor(memDC, Theme::Get().ClrTextPrimary());
+            RECT rcProgTxt = { rcCard.left + barMarginX, topY, rcCard.right - barMarginX, topY + textH };
+            DrawTextW(memDC, progText.c_str(), -1, &rcProgTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            int barY = topY + textH + Theme::Get().Scale(10, hwnd);
+            RECT rcTrack = { rcCard.left + barMarginX, barY, rcCard.right - barMarginX, barY + barH };
+            COLORREF trackClr = isDark ? RGB(54, 58, 66) : RGB(224, 228, 234);
+            Theme::DrawSmoothRoundRect(memDC, rcTrack, barH / 2, trackClr, trackClr, 0.0f);
+
+            int pct = (st->dlPercent >= 0) ? st->dlPercent : (st->dlBytes > 0 ? 25 : 8);
+            int fillW = (int)((int64_t)(rcTrack.right - rcTrack.left) * pct / 100);
+            if (fillW < barH && pct > 0) fillW = barH;
+            if (fillW > (rcTrack.right - rcTrack.left)) fillW = rcTrack.right - rcTrack.left;
+            if (fillW > 0) {
+                RECT rcFill = { rcTrack.left, rcTrack.top, rcTrack.left + fillW, rcTrack.bottom };
+                COLORREF accClr = Theme::Get().ClrAccent();
+                Theme::DrawSmoothRoundRect(memDC, rcFill, barH / 2, accClr, accClr, 0.0f);
+            }
         } else {
-            drawInfo(i18n.Pick(L"发布地址", L"發佈位址", L"Releases", L"配布先"), RELEASES_URL, Theme::Get().ClrTextSecondary());
+            drawInfo(i18n.Pick(L"当前版本", L"目前版本", L"Current", L"現在の版"), std::wstring(CURRENT_VERSION) + L" (x64 Release)", Theme::Get().ClrTextPrimary());
+            if (curStatus == UpdateCheckStatus::Checking) {
+                drawInfo(i18n.Pick(L"最新版本", L"最新版本", L"Latest", L"最新版"), i18n.Pick(L"正在查询...", L"正在查詢...", L"Checking...", L"確認中..."), Theme::Get().ClrTextSecondary());
+            } else if (curStatus == UpdateCheckStatus::UpToDate) {
+                drawInfo(i18n.Pick(L"最新版本", L"最新版本", L"Latest", L"最新版"), st->tagName.empty() ? std::wstring(CURRENT_VERSION) : st->tagName, RGB(16, 152, 72));
+            } else if (curStatus == UpdateCheckStatus::UpdateAvailable) {
+                drawInfo(i18n.Pick(L"最新版本", L"最新版本", L"Latest", L"最新版"), st->tagName, Theme::Get().ClrAccent());
+            } else {
+                drawInfo(i18n.Pick(L"发布地址", L"發佈位址", L"Releases", L"配布先"), RELEASES_URL, Theme::Get().ClrTextSecondary());
+            }
         }
 
         SelectObject(memDC, oldFont);
@@ -773,22 +1182,60 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
         if (id == IDOK) {
-            if (st && (st->status == UpdateCheckStatus::UpdateAvailable || st->status == UpdateCheckStatus::Error)) {
+            if (st && st->status == UpdateCheckStatus::UpdateAvailable) {
+                std::wstring dlUrl = st->downloadUrl.empty() ? BuildDefaultExeDownloadUrl(st->tagName) : st->downloadUrl;
+                if (!dlUrl.empty()) {
+                    st->downloadUrl = dlUrl;
+                    st->status = UpdateCheckStatus::Downloading;
+                    st->isDownloadError = false;
+                    st->dlPercent = -1;
+                    st->dlBytes = 0;
+                    st->dlTotalBytes = 0;
+                    st->cancelDownload = std::make_shared<std::atomic<bool>>(false);
+                    LayoutUpdateButtons(hwnd, st);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    StartAsyncUpdateDownload(hwnd, dlUrl, st->alive, st->cancelDownload);
+                    return 0;
+                }
+                ShellExecuteW(nullptr, L"open", st->htmlUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (st && st->status == UpdateCheckStatus::Error) {
                 ShellExecuteW(nullptr, L"open", st->htmlUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
             DestroyWindow(hwnd);
             return 0;
         }
         if (id == 2001 && st) {
-            if (st->status == UpdateCheckStatus::Error) { // Retry
-                st->status = UpdateCheckStatus::Checking;
+            if (st->status == UpdateCheckStatus::Downloading) { // Cancel download
+                if (st->cancelDownload) st->cancelDownload->store(true);
+                st->status = UpdateCheckStatus::UpdateAvailable;
                 LayoutUpdateButtons(hwnd, st);
                 InvalidateRect(hwnd, nullptr, FALSE);
-                StartAsyncUpdateCheck(hwnd, st->alive);
+            } else if (st->status == UpdateCheckStatus::Error) { // Retry check or retry download
+                if (st->isDownloadError && !st->downloadUrl.empty()) {
+                    st->status = UpdateCheckStatus::Downloading;
+                    st->isDownloadError = false;
+                    st->dlPercent = -1;
+                    st->dlBytes = 0;
+                    st->dlTotalBytes = 0;
+                    st->cancelDownload = std::make_shared<std::atomic<bool>>(false);
+                    LayoutUpdateButtons(hwnd, st);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    StartAsyncUpdateDownload(hwnd, st->downloadUrl, st->alive, st->cancelDownload);
+                } else {
+                    st->isDownloadError = false;
+                    st->status = UpdateCheckStatus::Checking;
+                    LayoutUpdateButtons(hwnd, st);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    StartAsyncUpdateCheck(hwnd, st->alive);
+                }
             } else if (st->status == UpdateCheckStatus::UpToDate) { // Open Releases
                 ShellExecuteW(nullptr, L"open", RELEASES_URL, nullptr, nullptr, SW_SHOWNORMAL);
-            } else if (st->status == UpdateCheckStatus::UpdateAvailable && st->isAutoPrompt) { // Remind later
-                DestroyWindow(hwnd);
+            } else if (st->status == UpdateCheckStatus::UpdateAvailable) {
+                if (st->isAutoPrompt) { // Remind later
+                    DestroyWindow(hwnd);
+                } else { // Open Releases (manual check dialog secondary button)
+                    ShellExecuteW(nullptr, L"open", st->htmlUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
             }
             return 0;
         }
@@ -815,6 +1262,7 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DESTROY:
         if (st) {
             st->alive->store(false);
+            if (st->cancelDownload) st->cancelDownload->store(true);
         }
         return 0;
     }
@@ -910,6 +1358,7 @@ void ShowAutoUpdatePrompt(HWND hwndParent, const std::wstring& tagName, const st
     st.status = UpdateCheckStatus::UpdateAvailable;
     st.tagName = tagName;
     st.htmlUrl = htmlUrl.empty() ? RELEASES_URL : htmlUrl;
+    st.downloadUrl = BuildDefaultExeDownloadUrl(tagName);
     RunUpdateDialogModal(hwndParent, st,
         I18n::Get().Pick(L"发现新版本", L"發現新版本", L"Update Available", L"新しいバージョン"));
 }
