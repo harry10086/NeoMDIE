@@ -188,6 +188,10 @@ private:
   bool m_calcFolderSize = false;
 
   int m_dropHighlightItem = -1;
+  bool m_iconDragPending = false;
+  int m_iconDragItem = -1;
+  POINT m_iconDragStartPt = { 0, 0 };
+  bool m_iconDragDeselectOthersOnUp = false;
   bool m_preventRenameOnActivate = false;
   bool m_pendingRefreshAfterRename = false;
   bool m_imeComposing = false;

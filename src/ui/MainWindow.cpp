@@ -660,6 +660,19 @@ void MainWindow::BuildMenu() {
         }
     }
     AppendMenuW(hToolsMenu, MF_POPUP, (UINT_PTR)hScriptSub, i18n.Pick(L"脚本扩展(&E)", L"腳本擴充(&E)", L"Scripts(&E)", L"スクリプト(&E)"));
+
+    HMENU hNetSub = CreatePopupMenu();
+    AppendMenuW(hNetSub, MF_STRING, ID_TOOLS_ADD_NET_LOC,
+        i18n.Pick(L"添加一个网络位置(&N)...", L"新增網路位置(&N)...", L"Add a network location(&N)...", L"ネットワークの場所を追加(&N)..."));
+    AppendMenuW(hNetSub, MF_STRING, ID_TOOLS_MAP_DRIVE,
+        i18n.Pick(L"映射网络驱动器(&M)...", L"連線網路磁碟機(&M)...", L"Map network drive(&M)...", L"ネットワーク ドライブの割り当て(&M)..."));
+    AppendMenuW(hNetSub, MF_STRING, ID_TOOLS_DISCONNECT_DRIVE,
+        i18n.Pick(L"断开网络驱动器的连接(&D)...", L"中斷網路磁碟機連線(&D)...", L"Disconnect network drive(&D)...", L"ネットワーク ドライブの切断(&D)..."));
+    AppendMenuW(hNetSub, MF_STRING, ID_TOOLS_MEDIA_SERVER,
+        i18n.Pick(L"连接到媒体服务器(&S)...", L"連線至媒體伺服器(&S)...", L"Connect to a media server(&S)...", L"メディア サーバーに接続(&S)..."));
+    AppendMenuW(hToolsMenu, MF_POPUP, (UINT_PTR)hNetSub,
+        i18n.Pick(L"网络与驱动器(&N)", L"網路與磁碟機(&N)", L"Network & Drives(&N)", L"ネットワークとドライブ(&N)"));
+
     AppendMenuW(hToolsMenu, MF_STRING, ID_TOOLS_FOLDER_OPTIONS, i18n.Pick(L"系统文件夹选项(&O)...", L"系統資料夾選項(&O)...", L"Folder Options(&O)...", L"フォルダー オプション(&O)..."));
 
     HMENU hLangSub = CreatePopupMenu();
@@ -791,6 +804,7 @@ void MainWindow::CreateControls() {
     m_hwndBtnTree    = createBtn(L"\uE8A7", IDC_BTN_TREE);
     m_hwndBtnSplit   = createBtn(L"\uE740", IDC_BTN_SPLIT);
     m_hwndBtnPreview = createBtn(L"\uE896", IDC_BTN_PREVIEW);
+    m_hwndBtnTheme   = createBtn(L"\uE708", IDC_BTN_THEME);
     m_hwndBtnMenu    = createBtn(L"\uE700", IDC_BTN_MENU);
 
     // Tooltips
@@ -819,6 +833,7 @@ void MainWindow::CreateControls() {
     addTip(m_hwndBtnTree, i18n.Pick(L"文件夹目录树 (F8)", L"資料夾目錄樹 (F8)", L"Directory Tree (F8)", L"フォルダー ツリー (F8)"));
     addTip(m_hwndBtnSplit, i18n.Pick(L"多栏布局 (F4)", L"多欄版面 (F4)", L"Split View (F4)", L"分割表示 (F4)"));
     addTip(m_hwndBtnPreview, i18n.Pick(L"快速预览 (Alt+P)", L"快速預覽 (Alt+P)", L"Preview Pane (Alt+P)", L"プレビュー (Alt+P)"));
+    addTip(m_hwndBtnTheme, i18n.Pick(L"切换明暗主题", L"切換深淺主題", L"Toggle Light/Dark Theme", L"ライト/ダーク テーマ切替"));
     addTip(m_hwndBtnMenu, i18n.Pick(L"主菜单 (≡ / Alt+M)", L"主功能表 (≡ / Alt+M)", L"Main Menu (≡ / Alt+M)", L"メイン メニュー (≡ / Alt+M)"));
 
     // 3. Breadcrumb & FilterBar
@@ -1516,6 +1531,7 @@ void MainWindow::LayoutAll() {
     ShowWindow(m_hwndBtnTree, swStd);
     ShowWindow(m_hwndBtnSplit, swStd);
     ShowWindow(m_hwndBtnPreview, swStd);
+    ShowWindow(m_hwndBtnTheme, swStd);
 
     if (cfg.showToolbarStandard && showTB) {
         MoveWindow(m_hwndBtnBack, curX, barY, btnW, btnH, TRUE);
@@ -1528,26 +1544,24 @@ void MainWindow::LayoutAll() {
         curX += btnW + spacing * 2;
 
         MoveWindow(m_hwndBtnTree, curX, barY, btnW, btnH, TRUE);
-        curX += btnW + spacing;
-        MoveWindow(m_hwndBtnSplit, curX, barY, btnW, btnH, TRUE);
-        curX += btnW + spacing;
-        MoveWindow(m_hwndBtnPreview, curX, barY, btnW, btnH, TRUE);
         curX += btnW + spacing * 2;
     }
 
-    int rightMargin = Theme::Get().Scale(8, m_hwnd);
+    int rightMargin = Theme::Get().Scale(6, m_hwnd);
+    int rightBtnsW = (cfg.showToolbarStandard && showTB) ? (spacing * 2 + btnW * 3 + spacing * 2) : 0;
+    int rightReserve = rightMargin + rightBtnsW;
     int filterW = Theme::Get().Scale(cfg.filterBarWidth, m_hwnd);
     int splitBarToolW = (cfg.showToolbarAddress && cfg.showToolbarSearch && !cfg.lockToolbars && showTB) ? Theme::Get().Scale(5, m_hwnd) : 0;
-    int breadcrumbW = totalW - curX - filterW - splitBarToolW - rightMargin;
+    int breadcrumbW = totalW - curX - filterW - splitBarToolW - rightReserve;
     if (breadcrumbW < Theme::Get().Scale(120, m_hwnd)) {
         breadcrumbW = Theme::Get().Scale(120, m_hwnd);
-        filterW = totalW - curX - breadcrumbW - splitBarToolW - rightMargin;
+        filterW = totalW - curX - breadcrumbW - splitBarToolW - rightReserve;
         if (filterW < Theme::Get().Scale(100, m_hwnd)) filterW = Theme::Get().Scale(100, m_hwnd);
     }
 
     if (!cfg.showToolbarAddress) {
         ShowWindow(m_breadcrumb.GetHwnd(), SW_HIDE);
-        filterW = totalW - curX - rightMargin;
+        filterW = totalW - curX - rightReserve;
         if (filterW < Theme::Get().Scale(100, m_hwnd)) filterW = Theme::Get().Scale(100, m_hwnd);
     } else {
         ShowWindow(m_breadcrumb.GetHwnd(), showTB ? SW_SHOW : SW_HIDE);
@@ -1555,7 +1569,7 @@ void MainWindow::LayoutAll() {
 
     if (!cfg.showToolbarSearch) {
         ShowWindow(m_filterBar.GetHwnd(), SW_HIDE);
-        breadcrumbW = totalW - curX - rightMargin;
+        breadcrumbW = totalW - curX - rightReserve;
         if (breadcrumbW < Theme::Get().Scale(120, m_hwnd)) breadcrumbW = Theme::Get().Scale(120, m_hwnd);
     } else {
         ShowWindow(m_filterBar.GetHwnd(), showTB ? SW_SHOW : SW_HIDE);
@@ -1603,6 +1617,16 @@ void MainWindow::LayoutAll() {
         }
     }
 
+    // Right-side view/theme buttons: [Split] [Preview] [Light/Dark Theme]
+    if (cfg.showToolbarStandard && showTB) {
+        int rx = totalW - rightMargin - (btnW * 3 + spacing * 2);
+        MoveWindow(m_hwndBtnSplit, rx, barY, btnW, btnH, TRUE);
+        rx += btnW + spacing;
+        MoveWindow(m_hwndBtnPreview, rx, barY, btnW, btnH, TRUE);
+        rx += btnW + spacing;
+        MoveWindow(m_hwndBtnTheme, rx, barY, btnW, btnH, TRUE);
+    }
+
     // Links Bar
     if (m_linksVisible) {
         ShowWindow(m_linksBar.GetHwnd(), SW_SHOW);
@@ -1635,7 +1659,13 @@ void MainWindow::LayoutCenterArea() {
     bool showTB = cfg.showToolbarStandard || cfg.showToolbarAddress || cfg.showToolbarSearch;
     int toolbarH = showTB ? Theme::Get().Scale(38, m_hwnd) : 0;
     int linksH = (m_linksVisible && cfg.showToolbarLinks) ? Theme::Get().Scale(28, m_hwnd) : 0;
-    int statusH = (m_hwndStatusBar && cfg.showStatusBar) ? Theme::Get().Scale(24, m_hwnd) : 0;
+    int statusH = 0;
+    if (m_hwndStatusBar && cfg.showStatusBar) {
+        RECT rcSb = { 0 };
+        GetWindowRect(m_hwndStatusBar, &rcSb);
+        statusH = rcSb.bottom - rcSb.top;
+        if (statusH <= 0) statusH = Theme::Get().Scale(24, m_hwnd);
+    }
 
     int contentY = tabH + toolbarH + linksH;
     int contentH = totalH - contentY - statusH;
@@ -2559,6 +2589,7 @@ void MainWindow::OnCommand(UINT cmdId) {
     case ID_VIEW_REFRESH: {
         HCURSOR hOldCur = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
         ShellUtils::ClearFileIconCache();
+        m_tabBar.RefreshTabIcons();
         std::wstring curFilter = m_filterBar.GetText();
         for (int i = 0; i < m_multiPane.GetPaneCount(); ++i) {
             FileListView& pane = m_multiPane.GetPane(i);
@@ -2621,6 +2652,9 @@ void MainWindow::OnCommand(UINT cmdId) {
     case IDC_BTN_PREVIEW:
     case ID_VIEW_PREVIEW_TOGGLE:
         TogglePreview();
+        break;
+    case IDC_BTN_THEME:
+        OnCommand(ID_VIEW_DARK_MODE);
         break;
 
     case IDC_BTN_MENU: {
@@ -2919,6 +2953,22 @@ void MainWindow::OnCommand(UINT cmdId) {
         break;
     case ID_TOOLS_FOLDER_OPTIONS:
         ShellExecuteW(nullptr, L"open", L"control.exe", L"folders", nullptr, SW_SHOWNORMAL);
+        break;
+    case ID_TOOLS_MAP_DRIVE:
+        if (ShellUtils::MapNetworkDriveDialog(m_hwnd)) {
+            OnCommand(ID_VIEW_REFRESH);
+        }
+        break;
+    case ID_TOOLS_DISCONNECT_DRIVE:
+        if (ShellUtils::DisconnectNetworkDriveDialog(m_hwnd)) {
+            OnCommand(ID_VIEW_REFRESH);
+        }
+        break;
+    case ID_TOOLS_ADD_NET_LOC:
+        ShellUtils::AddNetworkLocationWizard(m_hwnd);
+        break;
+    case ID_TOOLS_MEDIA_SERVER:
+        ShellUtils::ConnectMediaServerDialog(m_hwnd);
         break;
     case ID_FILE_REOPEN_CLOSED_TAB:
         m_tabBar.ReopenClosedTab();
@@ -3365,6 +3415,7 @@ void MainWindow::DrawToolbarButton(DRAWITEMSTRUCT* pdis) {
     case IDC_BTN_TREE:    glyph[0] = 0xE8A9; break; // Navigation / Tree
     case IDC_BTN_SPLIT:   glyph[0] = 0xE784; break; // Split View
     case IDC_BTN_PREVIEW: glyph[0] = 0xE8FF; break; // Preview Pane
+    case IDC_BTN_THEME:   glyph[0] = Theme::Get().IsDarkMode() ? (wchar_t)0xE706 : (wchar_t)0xE708; break; // Sun / Moon
     case IDC_BTN_MENU:    glyph[0] = 0xE700; break; // Hamburger Menu (≡)
     default: return;
     }
@@ -3640,6 +3691,14 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         break;
     }
 
+    case WM_ERASEBKGND: {
+        HDC hdc = (HDC)wParam;
+        RECT rcClient;
+        GetClientRect(hwnd, &rcClient);
+        FillRect(hdc, &rcClient, Theme::Get().BrushBackground());
+        return 1;
+    }
+
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -3758,16 +3817,17 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             RECT rcClient;
             GetClientRect(hwnd, &rcClient);
             int totalW = rcClient.right - rcClient.left;
-            int rightMargin = Theme::Get().Scale(8, hwnd);
+            int rightMargin = Theme::Get().Scale(6, hwnd);
+            int btnW = Theme::Get().Scale(36, hwnd);
+            int spacing = Theme::Get().Scale(3, hwnd);
+            int rightBtnsW = Config::Get().showToolbarStandard ? (spacing * 2 + btnW * 3 + spacing * 2) : 0;
 
             int newFilterW = 0;
             if (Config::Get().searchBarFirst) {
-                int btnW = Theme::Get().Scale(36, hwnd);
-                int spacing = Theme::Get().Scale(3, hwnd);
-                int filterStartX = Theme::Get().Scale(6, hwnd) + (btnW + spacing) * 7 + spacing;
+                int filterStartX = Theme::Get().Scale(6, hwnd) + (Config::Get().showToolbarStandard ? ((btnW + spacing) * 5 + spacing * 2) : 0);
                 newFilterW = pt.x - filterStartX;
             } else {
-                newFilterW = (totalW - rightMargin) - pt.x;
+                newFilterW = (totalW - rightMargin - rightBtnsW) - pt.x;
             }
             int unscaled = (int)(newFilterW / Theme::Get().GetScaleFactor(hwnd));
             if (unscaled < 80) unscaled = 80;
@@ -3857,6 +3917,7 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             HMENU hMenu = CreatePopupMenu();
             auto& i18n = I18n::Get();
             AppendMenuW(hMenu, MF_STRING, 5001, i18n.Pick(L"显示主界面(&O)", L"顯示主視窗(&O)", L"Show NeoMDIE(&O)", L"NeoMDIE を表示(&O)"));
+            AppendMenuW(hMenu, MF_STRING, 5003, i18n.Pick(L"设置(&S)...", L"設定(&S)...", L"Settings(&S)...", L"設定(&S)..."));
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(hMenu, MF_STRING, 5002, i18n.Pick(L"退出(&X)", L"結束(&X)", L"Exit(&X)", L"終了(&X)"));
             SetForegroundWindow(hwnd);
@@ -3864,6 +3925,9 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             DestroyMenu(hMenu);
             if (cmd == 5001) {
                 RestoreFromTrayOrMinimized();
+            } else if (cmd == 5003) {
+                RestoreFromTrayOrMinimized();
+                OnCommand(ID_TOOLS_SETTINGS);
             } else if (cmd == 5002) {
                 m_forceClose = true;
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);

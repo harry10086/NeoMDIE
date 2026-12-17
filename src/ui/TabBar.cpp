@@ -121,6 +121,21 @@ static const COLORREF s_tabPalette[] = {
 };
 static size_t s_tabColorIndex = 0;
 
+static int ResolveTabFolderIcon(const std::wstring &path) {
+  DWORD attr = FILE_ATTRIBUTE_DIRECTORY;
+  if (!path.empty() && !ShellUtils::IsVirtualShellPath(path)) {
+    std::wstring norm = Util::NormalizePath(path);
+    bool isNet = (norm.length() >= 2 && norm[0] == L'\\' && norm[1] == L'\\');
+    if (!isNet && norm != L"此电脑" && norm != L"This PC") {
+      DWORD realAttr = GetFileAttributesW(norm.c_str());
+      if (realAttr != INVALID_FILE_ATTRIBUTES) {
+        attr = realAttr;
+      }
+    }
+  }
+  return ShellUtils::GetItemIconIndex(path, attr, true, false);
+}
+
 int TabBar::AddTab(const std::wstring &path, bool activate) {
   if (path.find(L"645FF040-5081-101B-9F08-00AA002F954E") != std::wstring::npos ||
       path.find(L"RecycleBinFolder") != std::wstring::npos) {
@@ -130,8 +145,7 @@ int TabBar::AddTab(const std::wstring &path, bool activate) {
   TabItem item;
   item.path = path;
   item.title = ShellUtils::GetDisplayName(path);
-  item.iconIndex =
-      ShellUtils::GetItemIconIndex(path, FILE_ATTRIBUTE_DIRECTORY, true);
+  item.iconIndex = ResolveTabFolderIcon(path);
   item.color = 0; // Default neutral unified styling
   item.layout = 0;
   item.panePaths = {path};
@@ -352,6 +366,17 @@ bool TabBar::IsTabPinned(int index) const {
   return false;
 }
 
+void TabBar::RefreshTabIcons() {
+  for (auto &tab : m_tabs) {
+    if (!tab.path.empty()) {
+      tab.iconIndex = ResolveTabFolderIcon(tab.path);
+    }
+  }
+  if (m_hwnd) {
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+  }
+}
+
 void TabBar::SetActiveTab(int index, bool force) {
   if (index < 0 || index >= (int)m_tabs.size())
     return;
@@ -380,8 +405,7 @@ void TabBar::SetTabPath(int index, const std::wstring &path) {
     m_tabs[index].path = path;
     if (!samePath || m_tabs[index].title.empty()) {
       m_tabs[index].title = ShellUtils::GetDisplayName(path);
-      m_tabs[index].iconIndex =
-          ShellUtils::GetItemIconIndex(path, FILE_ATTRIBUTE_DIRECTORY, true);
+      m_tabs[index].iconIndex = ResolveTabFolderIcon(path);
     }
     if (m_tabs[index].panePaths.empty()) {
       m_tabs[index].panePaths.push_back(path);

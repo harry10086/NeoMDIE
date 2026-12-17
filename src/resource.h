@@ -150,6 +150,10 @@
 #define ID_VIEW_TB_SWAP_ORDER           40167
 #define ID_VIEW_TB_RESET                40168
 #define ID_VIEW_DARK_MODE               40169
+#define ID_TOOLS_MAP_DRIVE              40210
+#define ID_TOOLS_DISCONNECT_DRIVE       40211
+#define ID_TOOLS_ADD_NET_LOC            40212
+#define ID_TOOLS_MEDIA_SERVER           40213
 
 // Language
 #define ID_LANG_ZH                      40070

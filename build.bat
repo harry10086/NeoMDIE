@@ -72,6 +72,7 @@ if "%BUILD_MODE%"=="debug" (
        src\ui\DirectoryTree.cpp ^
        src\ui\SettingsDialog.cpp ^
        src\ui\ModernDialogs.cpp ^
+       src\ui\FolderIconDialog.cpp ^
        src\ui\TabBar.cpp ^
        src\ui\BreadcrumbBar.cpp ^
        src\ui\FilterBar.cpp ^
@@ -103,6 +104,7 @@ if "%BUILD_MODE%"=="debug" (
        src\ui\DirectoryTree.cpp ^
        src\ui\SettingsDialog.cpp ^
        src\ui\ModernDialogs.cpp ^
+       src\ui\FolderIconDialog.cpp ^
        src\ui\TabBar.cpp ^
        src\ui\BreadcrumbBar.cpp ^
        src\ui\FilterBar.cpp ^

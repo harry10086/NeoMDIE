@@ -12,6 +12,7 @@
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "propsys.lib")
 #include "Theme.h"
+#include "FolderIconDialog.h"
 #include "..\core\I18n.h"
 #include "..\core\ShellUtils.h"
 
@@ -2521,6 +2522,41 @@ void FileListView::OnItemDoubleClicked(int itemIndex) {
 
 void FileListView::OnItemRightClicked(POINT ptScreen) {
     auto handleNeoCmd = [this](int cmd, const std::wstring& targetPath) {
+        if (cmd >= CMD_FOLDER_ICON_DIALOG && cmd <= CMD_FOLDER_ICON_COLOR_MAX) {
+            std::vector<std::wstring> folders;
+            for (const auto& p : GetSelectedPaths()) {
+                if (FolderIconCustomizer::CanCustomizeFolder(p)) {
+                    folders.push_back(p);
+                }
+            }
+            if (folders.empty() && FolderIconCustomizer::CanCustomizeFolder(targetPath)) {
+                folders.push_back(targetPath);
+            }
+            if (!folders.empty()) {
+                bool changed = false;
+                if (cmd == CMD_FOLDER_ICON_DIALOG) {
+                    HWND hTop = GetAncestor(m_hwnd, GA_ROOT);
+                    changed = FolderIconCustomizer::ShowCustomizeDialog(hTop ? hTop : m_hwnd, folders);
+                } else if (cmd == CMD_FOLDER_ICON_RESTORE) {
+                    changed = (FolderIconCustomizer::RestoreDefaultIconForFolders(folders) > 0);
+                } else if (cmd >= CMD_FOLDER_ICON_COLOR_BASE && cmd <= CMD_FOLDER_ICON_COLOR_MAX) {
+                    size_t ci = (size_t)(cmd - CMD_FOLDER_ICON_COLOR_BASE);
+                    const auto& qColors = FolderIconCustomizer::GetQuickColors();
+                    if (ci < qColors.size()) {
+                        changed = (FolderIconCustomizer::ApplyCustomIconToFolders(folders, qColors[ci].color) > 0);
+                    }
+                }
+                if (changed) {
+                    Refresh();
+                    HWND hTop = GetAncestor(m_hwnd, GA_ROOT);
+                    if (hTop) {
+                        SendMessageW(hTop, WM_COMMAND, ID_VIEW_REFRESH, 0);
+                    }
+                }
+            }
+            return;
+        }
+
         if (cmd >= CMD_BG_NEW_DYNAMIC_BASE && cmd <= CMD_BG_NEW_DYNAMIC_MAX) {
             size_t idx = (size_t)(cmd - CMD_BG_NEW_DYNAMIC_BASE);
             const auto& items = ShellUtils::GetShellNewItems();
@@ -2600,6 +2636,28 @@ void FileListView::OnItemRightClicked(POINT ptScreen) {
         case CMD_BG_PASTE: PasteToCurrent(); break;
         case CMD_BG_PASTE_SHORTCUT: PasteShortcut(); break;
         case CMD_BG_PROPERTIES: ShellUtils::ShowItemProperties(m_hwnd, targetPath); break;
+        case CMD_THISPC_MAP_DRIVE: {
+            if (ShellUtils::MapNetworkDriveDialog(m_hwnd)) {
+                HWND hTop = GetAncestor(m_hwnd, GA_ROOT);
+                if (hTop) SendMessageW(hTop, WM_COMMAND, ID_VIEW_REFRESH, 0);
+                else Refresh();
+            }
+            break;
+        }
+        case CMD_THISPC_DISCONNECT_DRIVE: {
+            if (ShellUtils::DisconnectNetworkDriveDialog(m_hwnd)) {
+                HWND hTop = GetAncestor(m_hwnd, GA_ROOT);
+                if (hTop) SendMessageW(hTop, WM_COMMAND, ID_VIEW_REFRESH, 0);
+                else Refresh();
+            }
+            break;
+        }
+        case CMD_THISPC_ADD_NET_LOC:
+            ShellUtils::AddNetworkLocationWizard(m_hwnd);
+            break;
+        case CMD_THISPC_MEDIA_SERVER:
+            ShellUtils::ConnectMediaServerDialog(m_hwnd);
+            break;
         case CMD_BG_NEW_SHORTCUT: {
             if (m_currentPath.empty() || m_currentPath == L"This PC" || m_currentPath == L"此电脑") {
                 break;
@@ -2880,6 +2938,7 @@ void FileListView::StartCustomIconLoader() {
     struct CustomIconTask {
         std::wstring fullPath;
         DWORD attributes;
+        bool isFolder;
     };
     std::vector<CustomIconTask> tasks;
 
@@ -2891,11 +2950,18 @@ void FileListView::StartCustomIconLoader() {
     auto tryAddRow = [&](int row) {
         if (row < 0 || row >= count) return;
         const auto& item = m_allItems[m_filteredIndices[row]];
-        if (!item.isFolder) {
+        if (item.isFolder) {
+            if (!item.isDrive && !ShellUtils::IsVirtualShellPath(item.fullPath) &&
+                (item.attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM))) {
+                if (ShellUtils::GetCustomPathIcon(item.fullPath) < 0) {
+                    tasks.push_back({ item.fullPath, item.attributes, true });
+                }
+            }
+        } else {
             const std::wstring& ext = item.ext;
             if (ext == L".exe" || ext == L".lnk" || ext == L".ico" || ext == L".cur" || ext == L".scr") {
                 if (ShellUtils::GetCustomPathIcon(item.fullPath) < 0) {
-                    tasks.push_back({ item.fullPath, item.attributes });
+                    tasks.push_back({ item.fullPath, item.attributes, false });
                 }
             }
         }
@@ -2926,7 +2992,7 @@ void FileListView::StartCustomIconLoader() {
                 return;
             }
 
-            int icon = ShellUtils::GetItemIconIndex(tasks[i].fullPath, tasks[i].attributes, false, false);
+            int icon = ShellUtils::GetItemIconIndex(tasks[i].fullPath, tasks[i].attributes, tasks[i].isFolder, false);
             if (icon >= 0) {
                 updatedAny = true;
             }
@@ -3455,6 +3521,24 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                 if (isAlreadySel && isAlreadyFoc && selCount == 1) {
                     pThis->m_renameTargetItem = hit;
                     SetTimer(hwnd, 705, GetDoubleClickTime() + 60, nullptr);
+                    pThis->m_iconDragPending = true;
+                    pThis->m_iconDragItem = hit;
+                    pThis->m_iconDragStartPt = { x, y };
+                    pThis->m_iconDragDeselectOthersOnUp = false;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+
+                if (isAlreadySel && selCount > 1) {
+                    // Keep multi-selection intact so user can drag all selected items;
+                    // if they release without dragging, WM_LBUTTONUP collapses selection to 'hit'.
+                    ListView_SetItemState(hwnd, hit, LVIS_FOCUSED, LVIS_FOCUSED);
+                    pThis->InvalidateItemCell(hit);
+                    pThis->m_iconDragPending = true;
+                    pThis->m_iconDragItem = hit;
+                    pThis->m_iconDragStartPt = { x, y };
+                    pThis->m_iconDragDeselectOthersOnUp = true;
+                    SetCapture(hwnd);
                     return 0;
                 }
 
@@ -3473,6 +3557,12 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     pThis->onSelectionChanged(pThis->m_allItems[idx].fullPath);
                 }
                 pThis->NotifyStatus();
+
+                pThis->m_iconDragPending = true;
+                pThis->m_iconDragItem = hit;
+                pThis->m_iconDragStartPt = { x, y };
+                pThis->m_iconDragDeselectOthersOnUp = false;
+                SetCapture(hwnd);
                 return 0;
             } else if (ctrl) {
                 bool isSel = (ListView_GetItemState(hwnd, hit, LVIS_SELECTED) & LVIS_SELECTED) != 0;
@@ -3764,9 +3854,68 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         pThis->m_gesture.OnRButtonDown(hwnd, x, y);
         return 0;
     }
+    case WM_LBUTTONUP: {
+        if (pThis && pThis->m_iconDragPending) {
+            int clickedItem = pThis->m_iconDragItem;
+            bool collapseSelection = pThis->m_iconDragDeselectOthersOnUp;
+            pThis->m_iconDragPending = false;
+            pThis->m_iconDragDeselectOthersOnUp = false;
+            pThis->m_iconDragItem = -1;
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            if (collapseSelection && clickedItem >= 0) {
+                int curSel = -1;
+                while ((curSel = ListView_GetNextItem(hwnd, curSel, LVNI_SELECTED)) != -1) {
+                    if (curSel != clickedItem) {
+                        ListView_SetItemState(hwnd, curSel, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                        pThis->InvalidateItemCell(curSel);
+                    }
+                }
+                ListView_SetItemState(hwnd, clickedItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                pThis->InvalidateItemCell(clickedItem);
+                if (pThis->onSelectionChanged && clickedItem < (int)pThis->m_filteredIndices.size()) {
+                    int idx = pThis->m_filteredIndices[clickedItem];
+                    pThis->onSelectionChanged(pThis->m_allItems[idx].fullPath);
+                }
+                pThis->NotifyStatus();
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_CAPTURECHANGED: {
+        if (pThis && pThis->m_iconDragPending) {
+            pThis->m_iconDragPending = false;
+            pThis->m_iconDragDeselectOthersOnUp = false;
+            pThis->m_iconDragItem = -1;
+        }
+        break;
+    }
     case WM_MOUSEMOVE: {
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
+
+        if (pThis && pThis->m_iconDragPending && (wParam & MK_LBUTTON)) {
+            int dx = abs(x - pThis->m_iconDragStartPt.x);
+            int dy = abs(y - pThis->m_iconDragStartPt.y);
+            int dragCx = (std::max)(4, GetSystemMetrics(SM_CXDRAG));
+            int dragCy = (std::max)(4, GetSystemMetrics(SM_CYDRAG));
+            if (dx >= dragCx || dy >= dragCy) {
+                int dragItem = pThis->m_iconDragItem;
+                pThis->m_iconDragPending = false;
+                pThis->m_iconDragDeselectOthersOnUp = false;
+                pThis->m_iconDragItem = -1;
+                pThis->KillRenameTimer();
+                if (GetCapture() == hwnd) {
+                    ReleaseCapture();
+                }
+                if (dragItem >= 0) {
+                    pThis->StartDragDrop(dragItem);
+                }
+                return 0;
+            }
+        }
 
         if (pThis && pThis->m_renameTargetItem >= 0 && (wParam & MK_LBUTTON)) {
             pThis->KillRenameTimer();

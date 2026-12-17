@@ -50,6 +50,18 @@ enum NeoMDIECommand {
     CMD_BG_NEW_RTF           = 0x7139,
     CMD_BG_NEW_SHORTCUT      = 0x713A,
 
+    // Folder icon customization (0x7140 - 0x7149)
+    CMD_FOLDER_ICON_DIALOG     = 0x7140,
+    CMD_FOLDER_ICON_RESTORE    = 0x7141,
+    CMD_FOLDER_ICON_COLOR_BASE = 0x7142,
+    CMD_FOLDER_ICON_COLOR_MAX  = 0x7149,
+
+    // This PC network & media server commands (0x7150 - 0x7153)
+    CMD_THISPC_MAP_DRIVE        = 0x7150,
+    CMD_THISPC_DISCONNECT_DRIVE = 0x7151,
+    CMD_THISPC_ADD_NET_LOC      = 0x7152,
+    CMD_THISPC_MEDIA_SERVER     = 0x7153,
+
     // Dynamic ShellNew commands
     CMD_BG_NEW_DYNAMIC_BASE  = 0x7200,
     CMD_BG_NEW_DYNAMIC_MAX   = 0x72FF
@@ -166,4 +178,10 @@ namespace ShellUtils {
     bool IsExplorerReplaced();
     bool SetExplorerReplaced(bool enable);
     void CheckForUpdates(HWND hwndParent);
+
+    // Network Drive & Media Server native Windows dialogs
+    bool MapNetworkDriveDialog(HWND hwnd);
+    bool DisconnectNetworkDriveDialog(HWND hwnd);
+    void AddNetworkLocationWizard(HWND hwnd);
+    void ConnectMediaServerDialog(HWND hwnd);
 }

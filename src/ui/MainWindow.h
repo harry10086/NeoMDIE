@@ -103,6 +103,7 @@ private:
     HWND m_hwndBtnTree = nullptr;
     HWND m_hwndBtnSplit = nullptr;
     HWND m_hwndBtnPreview = nullptr;
+    HWND m_hwndBtnTheme = nullptr;
     HWND m_hwndBtnMenu = nullptr;
     HWND m_hwndTooltip = nullptr;
     HMENU m_hMenuBar = nullptr;
@@ -150,4 +151,5 @@ private:
     static const UINT IDC_BTN_PREVIEW = 2007;
     static const UINT IDC_BTN_NEWTAB = 2008;
     static const UINT IDC_BTN_MENU = 2009;
+    static const UINT IDC_BTN_THEME = 2010;
 };

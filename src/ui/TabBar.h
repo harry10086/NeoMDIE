@@ -61,6 +61,7 @@ public:
 
   std::wstring GetTabPath(int index) const;
   void SetTabPath(int index, const std::wstring &path);
+  void RefreshTabIcons();
 
   void SetTabColor(int index, COLORREF color);
   COLORREF GetTabColor(int index) const;

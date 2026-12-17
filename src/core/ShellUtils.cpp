@@ -1,5 +1,8 @@
 #include "ShellUtils.h"
 #include "I18n.h"
+#include "..\ui\FolderIconDialog.h"
+#include <winnetwk.h>
+#pragma comment(lib, "mpr.lib")
 #include "Config.h"
 #include "..\resource.h"
 #include <set>
@@ -702,6 +705,63 @@ int GetItemIconIndex(const std::wstring& path, DWORD attr, bool isFolder, bool f
             auto itS = s_specialFolderIcons.find(lower);
             if (itS != s_specialFolderIcons.end()) {
                 return itS->second;
+            }
+
+            // Support custom desktop.ini folder icons (Windows marks such folders READONLY or SYSTEM)
+            bool isNetPath = (norm.length() >= 2 && norm[0] == L'\\' && norm[1] == L'\\');
+            if (!isNetPath && !IsVirtualShellPath(norm) && (attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM))) {
+                {
+                    std::lock_guard<std::mutex> lock(s_iconCacheMutex);
+                    auto itC = s_customPathIconCache.find(path);
+                    if (itC != s_customPathIconCache.end()) {
+                        return itC->second;
+                    }
+                }
+                if (!fastOnly) {
+                    int resolvedIcon = -1;
+                    // Directly resolve IconResource from desktop.ini so newly generated .neomdie_icon_*.ico
+                    // bypasses Windows Explorer's stale folder icon cache and loads all icon sizes immediately.
+                    std::wstring iniPath = Util::CombinePath(norm, L"desktop.ini");
+                    if (GetFileAttributesW(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        wchar_t iconRes[MAX_PATH * 2] = { 0 };
+                        GetPrivateProfileStringW(L".ShellClassInfo", L"IconResource", L"", iconRes, MAX_PATH * 2, iniPath.c_str());
+                        if (iconRes[0] == L'\0') {
+                            GetPrivateProfileStringW(L".ShellClassInfo", L"IconFile", L"", iconRes, MAX_PATH * 2, iniPath.c_str());
+                        }
+                        if (iconRes[0] != L'\0') {
+                            std::wstring icoSpec(iconRes);
+                            size_t comma = icoSpec.rfind(L',');
+                            if (comma != std::wstring::npos) {
+                                icoSpec = icoSpec.substr(0, comma);
+                            }
+                            while (!icoSpec.empty() && (icoSpec.front() == L' ' || icoSpec.front() == L'"')) icoSpec.erase(icoSpec.begin());
+                            while (!icoSpec.empty() && (icoSpec.back() == L' ' || icoSpec.back() == L'"')) icoSpec.pop_back();
+                            std::wstring icoFull = icoSpec;
+                            if (PathIsRelativeW(icoFull.c_str())) {
+                                icoFull = Util::CombinePath(norm, icoFull);
+                            }
+                            const wchar_t* ext = PathFindExtensionW(icoFull.c_str());
+                            if (ext && _wcsicmp(ext, L".ico") == 0 && GetFileAttributesW(icoFull.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                SHFILEINFOW sfiIco = { 0 };
+                                SHGetFileInfoW(icoFull.c_str(), 0, &sfiIco, sizeof(sfiIco), SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
+                                if (SHGetFileInfoW(icoFull.c_str(), 0, &sfiIco, sizeof(sfiIco), SHGFI_SYSICONINDEX | SHGFI_SMALLICON) != 0 && sfiIco.iIcon >= 0) {
+                                    resolvedIcon = sfiIco.iIcon;
+                                }
+                            }
+                        }
+                    }
+                    if (resolvedIcon < 0) {
+                        SHFILEINFOW sfiF = { 0 };
+                        if (SHGetFileInfoW(norm.c_str(), 0, &sfiF, sizeof(sfiF), SHGFI_SYSICONINDEX | SHGFI_SMALLICON) != 0 && sfiF.iIcon >= 0) {
+                            resolvedIcon = sfiF.iIcon;
+                        }
+                    }
+                    if (resolvedIcon >= 0) {
+                        std::lock_guard<std::mutex> lock(s_iconCacheMutex);
+                        s_customPathIconCache[path] = resolvedIcon;
+                        return resolvedIcon;
+                    }
+                }
             }
         }
 
@@ -1974,6 +2034,33 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
                     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
                     if (!isVirtualFirst) {
                         AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_PIN_QUICKACCESS, i18n.Pick(L"固定到快速访问(&P)", L"釘選至快速存取(&P)", L"Pin to Quick Access(&P)", L"クイック アクセスにピン留め(&P)"));
+                        if (FolderIconCustomizer::CanCustomizeFolder(firstPath)) {
+                            HMENU hIconSub = CreatePopupMenu();
+                            const auto& qColors = FolderIconCustomizer::GetQuickColors();
+                            static std::vector<HBITMAP> s_quickColorBmps;
+                            if (s_quickColorBmps.empty()) {
+                                int iconSz = GetSystemMetrics(SM_CXSMICON);
+                                if (iconSz < 16) iconSz = 16;
+                                for (const auto& qc : qColors) {
+                                    s_quickColorBmps.push_back(FolderIconCustomizer::CreateColorFolderMenuBitmap(qc.color, iconSz));
+                                }
+                            }
+                            for (size_t ci = 0; ci < qColors.size() && ci < 8; ++ci) {
+                                const auto& qc = qColors[ci];
+                                UINT cmdId = CMD_FOLDER_ICON_COLOR_BASE + (UINT)ci;
+                                AppendMenuW(hIconSub, MF_STRING, cmdId, i18n.Pick(qc.nameZh, qc.nameTw, qc.nameEn, qc.nameJa));
+                                if (ci < s_quickColorBmps.size() && s_quickColorBmps[ci]) {
+                                    MENUITEMINFOW mii = { sizeof(mii) };
+                                    mii.fMask = MIIM_BITMAP;
+                                    mii.hbmpItem = s_quickColorBmps[ci];
+                                    SetMenuItemInfoW(hIconSub, cmdId, FALSE, &mii);
+                                }
+                            }
+                            AppendMenuW(hIconSub, MF_SEPARATOR, 0, nullptr);
+                            AppendMenuW(hIconSub, MF_STRING, CMD_FOLDER_ICON_DIALOG, i18n.Pick(L"自定义图标样式(&C)...", L"自訂圖示樣式(&C)...", L"Customize Icon Style(&C)...", L"アイコン スタイルをカスタマイズ(&C)..."));
+                            AppendMenuW(hIconSub, MF_STRING, CMD_FOLDER_ICON_RESTORE, i18n.Pick(L"恢复默认图标(&R)", L"還原預設圖示(&R)", L"Restore Default Icon(&R)", L"既定のアイコンに戻す(&R)"));
+                            AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hIconSub, i18n.Pick(L"定制文件夹图标(&I)", L"自訂資料夾圖示(&I)", L"Customize Folder Icon(&I)", L"フォルダー アイコン(&I)"));
+                        }
                     }
                 }
                 AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_EXPLORER, i18n.Pick(L"在资源管理器中打开(&E)", L"在檔案總管中開啟(&E)", L"Open in File Explorer(&E)", L"エクスプローラーで開く(&E)"));
@@ -2175,12 +2262,26 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
     AppendMenuW(hMenu, MF_STRING, CMD_BG_REFRESH, i18n.Pick(L"刷新(&E)\tF5", L"重新整理(&E)\tF5", L"Refresh(&E)\tF5", L"最新の情報に更新(&E)\tF5"));
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    // 4. Paste / Paste Shortcut / Undo
-    bool canPaste = CanPasteFromClipboard() && currentDir != L"This PC" && currentDir != L"此电脑";
-    AppendMenuW(hMenu, MF_STRING | (canPaste ? 0 : MF_GRAYED), CMD_BG_PASTE, i18n.Pick(L"粘贴(&P)\tCtrl+V", L"貼上(&P)\tCtrl+V", L"Paste(&P)\tCtrl+V", L"貼り付け(&P)\tCtrl+V"));
-    AppendMenuW(hMenu, MF_STRING | (canPaste ? 0 : MF_GRAYED), CMD_BG_PASTE_SHORTCUT, i18n.Pick(L"粘贴快捷方式(&S)", L"貼上捷徑(&S)", L"Paste shortcut(&S)", L"ショートカットの貼り付け(&S)"));
-    AppendMenuW(hMenu, MF_STRING | MF_GRAYED, CMD_BG_UNDO, i18n.Pick(L"撤消(&U)\tCtrl+Z", L"復原(&U)\tCtrl+Z", L"Undo(&U)\tCtrl+Z", L"元に戻す(&U)\tCtrl+Z"));
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    // 4. This PC Network & Media Server commands OR Paste / Paste Shortcut / Undo
+    bool isThisPC = (currentDir.empty() || currentDir == L"This PC" || currentDir == L"此电脑" ||
+                     _wcsicmp(currentDir.c_str(), L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") == 0);
+    if (isThisPC) {
+        AppendMenuW(hMenu, MF_STRING, CMD_THISPC_ADD_NET_LOC,
+            i18n.Pick(L"添加一个网络位置(&N)...", L"新增網路位置(&N)...", L"Add a network location(&N)...", L"ネットワークの場所を追加(&N)..."));
+        AppendMenuW(hMenu, MF_STRING, CMD_THISPC_MAP_DRIVE,
+            i18n.Pick(L"映射网络驱动器(&M)...", L"連線網路磁碟機(&M)...", L"Map network drive(&M)...", L"ネットワーク ドライブの割り当て(&M)..."));
+        AppendMenuW(hMenu, MF_STRING, CMD_THISPC_DISCONNECT_DRIVE,
+            i18n.Pick(L"断开网络驱动器的连接(&D)...", L"中斷網路磁碟機連線(&D)...", L"Disconnect network drive(&D)...", L"ネットワーク ドライブの切断(&D)..."));
+        AppendMenuW(hMenu, MF_STRING, CMD_THISPC_MEDIA_SERVER,
+            i18n.Pick(L"连接到媒体服务器(&S)...", L"連線至媒體伺服器(&S)...", L"Connect to a media server(&S)...", L"メディア サーバーに接続(&S)..."));
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    } else {
+        bool canPaste = CanPasteFromClipboard();
+        AppendMenuW(hMenu, MF_STRING | (canPaste ? 0 : MF_GRAYED), CMD_BG_PASTE, i18n.Pick(L"粘贴(&P)\tCtrl+V", L"貼上(&P)\tCtrl+V", L"Paste(&P)\tCtrl+V", L"貼り付け(&P)\tCtrl+V"));
+        AppendMenuW(hMenu, MF_STRING | (canPaste ? 0 : MF_GRAYED), CMD_BG_PASTE_SHORTCUT, i18n.Pick(L"粘贴快捷方式(&S)", L"貼上捷徑(&S)", L"Paste shortcut(&S)", L"ショートカットの貼り付け(&S)"));
+        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, CMD_BG_UNDO, i18n.Pick(L"撤消(&U)\tCtrl+Z", L"復原(&U)\tCtrl+Z", L"Undo(&U)\tCtrl+Z", L"元に戻す(&U)\tCtrl+Z"));
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    }
 
     // 5. Complete "新建 (New)" Submenu (Fully synchronized with Windows Explorer + NeoMDIE Markdown)
     bool isVirtualDir = IsVirtualShellPath(currentDir);
@@ -4016,7 +4117,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.1.9";
+        const std::wstring currentVer = L"v1.2.0";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")
@@ -4082,6 +4183,33 @@ bool GetDriveSpace(const std::wstring& drivePath, uint64_t& outFreeBytes, uint64
         return ok;
     }
     return false;
+}
+
+bool MapNetworkDriveDialog(HWND hwnd) {
+    HWND owner = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+    if (!owner) owner = hwnd;
+    DWORD res = WNetConnectionDialog(owner, RESOURCETYPE_DISK);
+    return (res == NO_ERROR);
+}
+
+bool DisconnectNetworkDriveDialog(HWND hwnd) {
+    HWND owner = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+    if (!owner) owner = hwnd;
+    DWORD res = WNetDisconnectDialog(owner, RESOURCETYPE_DISK);
+    return (res == NO_ERROR);
+}
+
+void AddNetworkLocationWizard(HWND hwnd) {
+    ShellExecuteW(hwnd, L"open", L"rundll32.exe", L"shwebsvc.dll,AddNetPlaceRunDll", nullptr, SW_SHOWNORMAL);
+}
+
+void ConnectMediaServerDialog(HWND hwnd) {
+    HINSTANCE h = ShellExecuteW(hwnd, L"open", L"explorer.exe",
+                                L"shell:::{8E908FC9-BECC-40f6-915B-F4CA0E70D03D}\\ShareMedia",
+                                nullptr, SW_SHOWNORMAL);
+    if ((INT_PTR)h <= 32) {
+        ShellExecuteW(hwnd, L"open", L"control.exe", L"/name Microsoft.NetworkAndSharingCenter", nullptr, SW_SHOWNORMAL);
+    }
 }
 
 } // namespace ShellUtils
