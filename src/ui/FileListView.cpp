@@ -1099,6 +1099,27 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
         m_historyIndex = (int)m_history.size() - 1;
     }
 
+    // Suppress redraw and clear previous folder's items BEFORE switching view mode
+    // so folder A is never briefly repainted using folder B's icon/tile layout.
+    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
+    struct NavRedrawGuard {
+        HWND hwnd;
+        bool active = true;
+        void Release(bool erase) {
+            if (active && hwnd) {
+                active = false;
+                SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | (erase ? RDW_ERASE : 0) | RDW_ALLCHILDREN);
+            }
+        }
+        ~NavRedrawGuard() { Release(true); }
+    } navRedrawGuard{ m_hwnd };
+
+    m_allItems.clear();
+    m_filteredIndices.clear();
+    ListView_SetItemCountEx(m_hwnd, 0, 0);
+    ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+
     // Restore per-folder view settings (Sort column, sort direction, view mode, foldersFirst, column widths)
     FolderViewSettings fvs = Config::Get().GetFolderView(normalized);
     if (fvs.foldersFirst >= 0) {
@@ -1114,9 +1135,9 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
         m_sortAsc = true;
     }
     if (fvs.viewMode >= 0 && fvs.viewMode != m_viewMode) {
-        SetViewMode(fvs.viewMode);
+        SetViewMode(fvs.viewMode, true);
     } else if (fvs.viewMode < 0 && m_viewMode != Config::Get().viewMode) {
-        SetViewMode(Config::Get().viewMode);
+        SetViewMode(Config::Get().viewMode, true);
     } else if (m_viewMode == 0) {
         RebuildColumns();
     }
@@ -1336,16 +1357,12 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
 
     SortItems();
     UpdateHeaderSortArrow();
-    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
     ListView_SetItemCountEx(m_hwnd, 0, 0);
     ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
     ApplyFilter();
     ValidateRect(m_hwnd, nullptr);
-    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
 
-    // Now that SysListView32 has computed real scroll ranges, suppress redraw again
-    // while performing scroll restoration so Win11 cannot paint/animate intermediate scroll frames
-    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
+    // Perform scroll restoration while redraw is still suppressed so Win11 cannot animate intermediate frames
     if (m_hasPendingRestore) {
         RestoreViewState(m_pendingRestoreState);
         m_hasPendingRestore = false;
@@ -1360,8 +1377,7 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
         m_pendingRenameAfterSelect = false;
         SelectItemByPath(target);
     }
-    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(m_hwnd, nullptr, FALSE);
+    navRedrawGuard.Release(true);
     if (doPendingRename) {
         StartRename();
     }
@@ -1695,7 +1711,7 @@ void FileListView::ReSort() {
     UpdateHeaderSortArrow();
 }
 
-void FileListView::SetViewMode(int mode) {
+void FileListView::SetViewMode(int mode, bool deferLoad) {
     m_viewMode = std::clamp(mode, 0, 7);
     if (!m_currentPath.empty()) {
         Config::Get().SetFolderViewMode(m_currentPath, m_viewMode);
@@ -1772,16 +1788,20 @@ void FileListView::SetViewMode(int mode) {
         SendMessageW(hTip, TTM_SETMAXTIPWIDTH, 0, 500);
     }
 
-    if (m_viewMode == 1 || m_viewMode == 2 || m_viewMode == 3 || m_viewMode == 6 || m_viewMode == 7) {
-        StartThumbnailLoader();
+    if (!deferLoad) {
+        if (m_viewMode == 1 || m_viewMode == 2 || m_viewMode == 3 || m_viewMode == 6 || m_viewMode == 7) {
+            StartThumbnailLoader();
+        } else {
+            CancelThumbnailLoader();
+        }
+
+        if (m_viewMode == 5) {
+            SendMessageW(m_hwnd, WM_HSCROLL, SB_LEFT, 0);
+            ListView_EnsureVisible(m_hwnd, 0, FALSE);
+            SendMessageW(m_hwnd, WM_HSCROLL, SB_LEFT, 0);
+        }
     } else {
         CancelThumbnailLoader();
-    }
-
-    if (m_viewMode == 5) {
-        SendMessageW(m_hwnd, WM_HSCROLL, SB_LEFT, 0);
-        ListView_EnsureVisible(m_hwnd, 0, FALSE);
-        SendMessageW(m_hwnd, WM_HSCROLL, SB_LEFT, 0);
     }
 
     UpdateHeaderSortArrow();
@@ -1789,7 +1809,9 @@ void FileListView::SetViewMode(int mode) {
     if (m_layoutW > 0 && m_layoutH > 0) {
         UpdateLayout(m_layoutX, m_layoutY, m_layoutW, m_layoutH);
     }
-    InvalidateRect(m_hwnd, nullptr, TRUE);
+    if (!deferLoad) {
+        InvalidateRect(m_hwnd, nullptr, TRUE);
+    }
 }
 
 void FileListView::SetShowHidden(bool show) {

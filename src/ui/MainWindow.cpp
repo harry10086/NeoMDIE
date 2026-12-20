@@ -7,6 +7,8 @@
 #include "..\core\I18n.h"
 #include "..\core\ShellUtils.h"
 #include "..\core\ScriptEngine.h"
+#include <wtsapi32.h>
+#pragma comment(lib, "wtsapi32.lib")
 
 static const wchar_t* MAINWINDOW_CLASS = L"NeoMDIE_MainWindow";
 static std::unordered_map<HWND, bool> s_btnHoverMap;
@@ -81,7 +83,21 @@ void MainWindow::RestoreFromTrayOrMinimized() {
     bool isHidden = !IsWindowVisible(m_hwnd);
     bool isMin = (IsIconic(m_hwnd) != FALSE);
     if (isHidden || isMin) {
-        if (m_wasMaximizedBeforeTray) {
+        bool shouldMax = m_quickPopupSavedValid ? m_quickPopupWasMaximized : m_wasMaximizedBeforeTray;
+        if (m_quickPopupSavedValid) {
+            WINDOWPLACEMENT wp = { sizeof(wp) };
+            if (GetWindowPlacement(m_hwnd, &wp)) {
+                int sw = m_quickPopupSavedNormalRect.right - m_quickPopupSavedNormalRect.left;
+                int sh = m_quickPopupSavedNormalRect.bottom - m_quickPopupSavedNormalRect.top;
+                if (sw >= 400 && sh >= 300) {
+                    wp.rcNormalPosition = m_quickPopupSavedNormalRect;
+                    wp.showCmd = shouldMax ? SW_MAXIMIZE : SW_RESTORE;
+                    SetWindowPlacement(m_hwnd, &wp);
+                }
+            }
+            m_quickPopupSavedValid = false;
+        }
+        if (shouldMax) {
             ShowWindow(m_hwnd, SW_MAXIMIZE);
         } else {
             ShowWindow(m_hwnd, SW_RESTORE);
@@ -308,6 +324,10 @@ HWND MainWindow::Create(HINSTANCE hInstance, int nCmdShow, const std::wstring& i
         WM_SHELL_ASSOC_CHANGED,
         1,
         &shEntry);
+    if (WTSRegisterSessionNotification(m_hwnd, NOTIFY_FOR_THIS_SESSION)) {
+        m_wtsRegistered = true;
+    }
+    RegisterQuickPopupHotKey();
     ModernDialogs::StartAutoUpdateCheck(m_hwnd, WM_AUTO_UPDATE_FOUND);
 
     return m_hwnd;
@@ -325,6 +345,13 @@ void MainWindow::UpdateWindowTitle(const std::wstring& path) {
 }
 
 void MainWindow::ApplyTheme() {
+    if (m_inApplyTheme || !m_hwnd) return;
+    struct ReentrancyGuard {
+        bool& flag;
+        explicit ReentrancyGuard(bool& f) : flag(f) { flag = true; }
+        ~ReentrancyGuard() { flag = false; }
+    } guard(m_inApplyTheme);
+
     Theme::Get().ApplyToWindow(m_hwnd);
     m_multiPane.ApplyTheme();
     for (int p = 0; p < 4; ++p) {
@@ -332,13 +359,187 @@ void MainWindow::ApplyTheme() {
     }
     m_tree.ApplyTheme();
     m_preview.ApplyTheme();
-    InvalidateRect(m_tabBar.GetHwnd(), nullptr, TRUE);
-    InvalidateRect(m_linksBar.GetHwnd(), nullptr, TRUE);
-    InvalidateRect(m_filterBar.GetHwnd(), nullptr, TRUE);
-    InvalidateRect(m_breadcrumb.GetHwnd(), nullptr, TRUE);
-    InvalidateRect(m_hwnd, nullptr, TRUE);
+    m_tabBar.ApplyTheme();
+    HWND hBtns[] = { m_hwndBtnBack, m_hwndBtnForward, m_hwndBtnUp, m_hwndBtnRefresh,
+                     m_hwndBtnTree, m_hwndBtnSplit, m_hwndBtnPreview, m_hwndBtnTheme, m_hwndBtnMenu };
+    for (HWND hb : hBtns) {
+        if (hb && IsWindow(hb)) InvalidateRect(hb, nullptr, TRUE);
+    }
+    if (m_linksBar.GetHwnd()) InvalidateRect(m_linksBar.GetHwnd(), nullptr, TRUE);
+    if (m_filterBar.GetHwnd()) InvalidateRect(m_filterBar.GetHwnd(), nullptr, TRUE);
+    if (m_breadcrumb.GetHwnd()) InvalidateRect(m_breadcrumb.GetHwnd(), nullptr, TRUE);
     if (m_hwndStatusBar) InvalidateRect(m_hwndStatusBar, nullptr, TRUE);
+    RedrawWindow(m_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     DrawMenuBar(m_hwnd);
+}
+
+void MainWindow::SyncThemeFromConfig() {
+    if (m_inApplyTheme || !m_hwnd || !m_tabBar.GetHwnd()) return;
+    int mode = Config::Get().themeMode;
+    if (mode == 0) {
+        Theme::Get().SetDarkMode(false);
+    } else if (mode == 1) {
+        Theme::Get().SetDarkMode(true);
+    } else {
+        Theme::Get().Initialize();
+    }
+    ApplyTheme();
+}
+
+static UINT ParseQuickPopupVk(const std::wstring& k) {
+    if (k.length() == 1) {
+        wchar_t ch = k[0];
+        if (ch >= L'a' && ch <= L'z') return (UINT)(ch - L'a' + 'A');
+        if (ch >= L'A' && ch <= L'Z') return (UINT)ch;
+        if (ch >= L'0' && ch <= L'9') return (UINT)ch;
+    }
+    if (_wcsicmp(k.c_str(), L"Space") == 0) return VK_SPACE;
+    if (_wcsicmp(k.c_str(), L"Tab") == 0) return VK_TAB;
+    if (_wcsicmp(k.c_str(), L"F1") == 0) return VK_F1;
+    if (_wcsicmp(k.c_str(), L"F2") == 0) return VK_F2;
+    if (_wcsicmp(k.c_str(), L"F3") == 0) return VK_F3;
+    if (_wcsicmp(k.c_str(), L"F4") == 0) return VK_F4;
+    if (_wcsicmp(k.c_str(), L"F5") == 0) return VK_F5;
+    if (_wcsicmp(k.c_str(), L"F6") == 0) return VK_F6;
+    if (_wcsicmp(k.c_str(), L"F7") == 0) return VK_F7;
+    if (_wcsicmp(k.c_str(), L"F8") == 0) return VK_F8;
+    if (_wcsicmp(k.c_str(), L"F9") == 0) return VK_F9;
+    if (_wcsicmp(k.c_str(), L"F10") == 0) return VK_F10;
+    if (_wcsicmp(k.c_str(), L"F11") == 0) return VK_F11;
+    if (_wcsicmp(k.c_str(), L"F12") == 0) return VK_F12;
+    return VK_SPACE;
+}
+
+void MainWindow::RegisterQuickPopupHotKey() {
+    if (!m_hwnd) return;
+    UnregisterHotKey(m_hwnd, HOTKEY_QUICK_POPUP);
+    Config& cfg = Config::Get();
+    if (!cfg.quickPopupEnabled) return;
+
+    UINT mods = MOD_NOREPEAT;
+    if (cfg.quickPopupCtrl) mods |= MOD_CONTROL;
+    if (cfg.quickPopupAlt) mods |= MOD_ALT;
+    if (cfg.quickPopupShift) mods |= MOD_SHIFT;
+    if (mods == MOD_NOREPEAT) {
+        mods |= MOD_CONTROL | MOD_ALT; // Safety: always require at least one modifier
+    }
+    UINT vk = ParseQuickPopupVk(cfg.quickPopupKey);
+    RegisterHotKey(m_hwnd, HOTKEY_QUICK_POPUP, mods, vk);
+}
+
+void MainWindow::ReleaseQuickPopupTopmost() {
+    if (!m_isQuickPopupTopmost) return;
+    m_isQuickPopupTopmost = false;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        SetWindowPos(m_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+void MainWindow::TriggerQuickPopup() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) return;
+
+    // Pressing the hotkey while already popped & focused toggles it away cleanly
+    if (m_isQuickPopupTopmost && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd) &&
+        GetForegroundWindow() == m_hwnd) {
+        ReleaseQuickPopupTopmost();
+        bool preserveMax = m_quickPopupSavedValid ? m_quickPopupWasMaximized : (IsZoomed(m_hwnd) != FALSE);
+        m_wasMaximizedBeforeTray = preserveMax;
+        if (Config::Get().minimizeToTray) {
+            AddTrayIcon();
+            ShowWindow(m_hwnd, SW_HIDE);
+        } else {
+            ShowWindow(m_hwnd, SW_MINIMIZE);
+        }
+        return;
+    }
+
+    // Snapshot pre-popup window state once so reopening restores previous maximized state & geometry
+    if (!m_quickPopupSavedValid) {
+        bool wasHiddenInTray = m_hasTrayIcon || !IsWindowVisible(m_hwnd);
+        bool wasMin = (IsIconic(m_hwnd) != FALSE);
+        m_quickPopupWasMaximized = (wasHiddenInTray || wasMin) ? m_wasMaximizedBeforeTray : (IsZoomed(m_hwnd) != FALSE);
+        WINDOWPLACEMENT wpSave = { sizeof(wpSave) };
+        if (GetWindowPlacement(m_hwnd, &wpSave)) {
+            m_quickPopupSavedNormalRect = wpSave.rcNormalPosition;
+        } else {
+            m_quickPopupSavedNormalRect = { 0, 0, 0, 0 };
+        }
+        m_quickPopupSavedValid = true;
+    }
+
+    if (m_hasTrayIcon) {
+        RemoveTrayIcon();
+    }
+
+    // Center on the monitor where the mouse cursor currently is
+    POINT ptCursor = { 0 };
+    GetCursorPos(&ptCursor);
+    HMONITOR hMon = MonitorFromPoint(ptCursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(hMon, &mi);
+    int workW = mi.rcWork.right - mi.rcWork.left;
+    int workH = mi.rcWork.bottom - mi.rcWork.top;
+
+    // Determine restored window size
+    WINDOWPLACEMENT wp = { sizeof(wp) };
+    int targetW = Config::Get().window.width;
+    int targetH = Config::Get().window.height;
+    if (GetWindowPlacement(m_hwnd, &wp)) {
+        int normW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+        int normH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+        if (normW >= 400 && normH >= 300) {
+            targetW = normW;
+            targetH = normH;
+        }
+    }
+    if (targetW >= workW || targetW < 480) targetW = (workW * 3) / 4;
+    if (targetH >= workH || targetH < 360) targetH = (workH * 3) / 4;
+
+    int x = mi.rcWork.left + (workW - targetW) / 2;
+    int y = mi.rcWork.top + (workH - targetH) / 2;
+
+    if (IsZoomed(m_hwnd) || IsIconic(m_hwnd)) {
+        ShowWindow(m_hwnd, SW_RESTORE);
+    } else if (!IsWindowVisible(m_hwnd)) {
+        ShowWindow(m_hwnd, SW_SHOW);
+    }
+
+    // Show centered and temporarily topmost for convenient drag-out
+    SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, targetW, targetH, SWP_SHOWWINDOW);
+    m_isQuickPopupTopmost = true;
+
+    // Reliable foreground activation from another process
+    HWND hFg = GetForegroundWindow();
+    DWORD curTid = GetCurrentThreadId();
+    DWORD fgTid = hFg ? GetWindowThreadProcessId(hFg, nullptr) : 0;
+    if (fgTid && fgTid != curTid) {
+        AttachThreadInput(fgTid, curTid, TRUE);
+        SetForegroundWindow(m_hwnd);
+        BringWindowToTop(m_hwnd);
+        AttachThreadInput(fgTid, curTid, FALSE);
+    } else {
+        SetForegroundWindow(m_hwnd);
+    }
+}
+
+void MainWindow::HideCaptionTooltip() {
+    if (m_hwnd) KillTimer(m_hwnd, TIMER_CAPTION_TIP);
+    if (m_hwndCaptionTip && IsWindow(m_hwndCaptionTip)) {
+        TOOLINFOW ti = { sizeof(ti) };
+        ti.hwnd = m_hwnd;
+        ti.uId = 1;
+        SendMessageW(m_hwndCaptionTip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
+    }
+    m_captionTipBtn = 0;
+}
+
+void MainWindow::UpdateCaptionTooltip(int btn) {
+    if (btn == m_captionTipBtn) return;
+    HideCaptionTooltip();
+    if (btn < 1 || btn > 3) return;
+    m_captionTipBtn = btn;
+    SetTimer(m_hwnd, TIMER_CAPTION_TIP, 450, nullptr);
 }
 
 void MainWindow::OnSettingsApplied() {
@@ -389,6 +590,7 @@ void MainWindow::OnSettingsApplied() {
     InvalidateRect(m_hwnd, nullptr, TRUE);
 
     RebuildAccelerators();
+    RegisterQuickPopupHotKey();
     if (ShellUtils::IsExplorerReplaced()) {
         UpdateWinEHook(m_hwnd, true);
     }
@@ -836,6 +1038,23 @@ void MainWindow::CreateControls() {
     addTip(m_hwndBtnTheme, i18n.Pick(L"切换明暗主题", L"切換深淺主題", L"Toggle Light/Dark Theme", L"ライト/ダーク テーマ切替"));
     addTip(m_hwndBtnMenu, i18n.Pick(L"主菜单 (≡ / Alt+M)", L"主功能表 (≡ / Alt+M)", L"Main Menu (≡ / Alt+M)", L"メイン メニュー (≡ / Alt+M)"));
 
+    // Tracking tooltip for native caption buttons (Min / Max-Restore / Close)
+    m_hwndCaptionTip = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASS, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        m_hwnd, nullptr, m_hInstance, nullptr
+    );
+    if (m_hwndCaptionTip) {
+        SetWindowPos(m_hwndCaptionTip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        TOOLINFOW ti = { sizeof(ti) };
+        ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+        ti.hwnd = m_hwnd;
+        ti.uId = 1;
+        ti.lpszText = (LPWSTR)L"";
+        SendMessageW(m_hwndCaptionTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+
     // 3. Breadcrumb & FilterBar
     m_breadcrumb.Create(m_hwnd, 102);
     m_filterBar.Create(m_hwnd, 103);
@@ -969,6 +1188,10 @@ void MainWindow::CreateControls() {
             auto* active = m_multiPane.GetActivePane();
             if (active) active->NavigateTo(path);
         }
+    };
+    m_linksBar.onGetCurrentPath = [this]() -> std::wstring {
+        auto* active = m_multiPane.GetActivePane();
+        return active ? active->GetCurrentPath() : L"";
     };
 
     // Wire up preview close
@@ -1482,16 +1705,16 @@ void MainWindow::LayoutAll() {
     int totalW = rcClient.right - rcClient.left;
     int totalH = rcClient.bottom - rcClient.top;
 
-    int tabH = Theme::Get().Scale(36, m_hwnd);
-    int toolbarH = Theme::Get().Scale(38, m_hwnd);
-    int linksH = m_linksVisible ? Theme::Get().Scale(28, m_hwnd) : 0;
+    int tabH = Theme::Get().Scale(38, m_hwnd);
+    int toolbarH = Theme::Get().Scale(40, m_hwnd);
+    int linksH = m_linksVisible ? Theme::Get().Scale(32, m_hwnd) : 0;
     int statusH = Theme::Get().Scale(24, m_hwnd);
 
     Config& cfg = Config::Get();
 
     // 1. Menu Button & TabBar
-    int menuBtnW = Theme::Get().Scale(34, m_hwnd);
-    int menuBtnH = Theme::Get().Scale(28, m_hwnd);
+    int menuBtnW = Theme::Get().Scale(36, m_hwnd);
+    int menuBtnH = Theme::Get().Scale(32, m_hwnd);
     int menuX = Theme::Get().Scale(6, m_hwnd);
     int menuY = (tabH - menuBtnH) / 2 + Theme::Get().Scale(1, m_hwnd);
     MoveWindow(m_hwndBtnMenu, menuX, menuY, menuBtnW, menuBtnH, TRUE);
@@ -1509,15 +1732,15 @@ void MainWindow::LayoutAll() {
     m_linksVisible = cfg.showToolbarLinks;
 
     bool showTB = cfg.showToolbarStandard || cfg.showToolbarAddress || cfg.showToolbarSearch;
-    toolbarH = showTB ? Theme::Get().Scale(38, m_hwnd) : 0;
-    linksH = m_linksVisible ? Theme::Get().Scale(28, m_hwnd) : 0;
+    toolbarH = showTB ? Theme::Get().Scale(40, m_hwnd) : 0;
+    linksH = m_linksVisible ? Theme::Get().Scale(32, m_hwnd) : 0;
     statusH = cfg.showStatusBar ? Theme::Get().Scale(24, m_hwnd) : 0;
 
     ShowWindow(m_hwndStatusBar, cfg.showStatusBar ? SW_SHOW : SW_HIDE);
 
     // 2. Toolbar
-    int btnW = Theme::Get().Scale(36, m_hwnd);
-    int btnH = Theme::Get().Scale(32, m_hwnd);
+    int btnW = Theme::Get().Scale(38, m_hwnd);
+    int btnH = Theme::Get().Scale(34, m_hwnd);
     int spacing = Theme::Get().Scale(3, m_hwnd);
     int barY = tabH + (toolbarH - btnH) / 2;
 
@@ -1655,10 +1878,10 @@ void MainWindow::LayoutCenterArea() {
     int totalH = rcClient.bottom - rcClient.top;
 
     Config& cfg = Config::Get();
-    int tabH = Theme::Get().Scale(36, m_hwnd);
+    int tabH = Theme::Get().Scale(38, m_hwnd);
     bool showTB = cfg.showToolbarStandard || cfg.showToolbarAddress || cfg.showToolbarSearch;
-    int toolbarH = showTB ? Theme::Get().Scale(38, m_hwnd) : 0;
-    int linksH = (m_linksVisible && cfg.showToolbarLinks) ? Theme::Get().Scale(28, m_hwnd) : 0;
+    int toolbarH = showTB ? Theme::Get().Scale(40, m_hwnd) : 0;
+    int linksH = (m_linksVisible && cfg.showToolbarLinks) ? Theme::Get().Scale(32, m_hwnd) : 0;
     int statusH = 0;
     if (m_hwndStatusBar && cfg.showStatusBar) {
         RECT rcSb = { 0 };
@@ -3457,6 +3680,40 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         break;
     }
     case WM_TIMER: {
+        if (wParam == TIMER_CAPTION_TIP) {
+            KillTimer(hwnd, TIMER_CAPTION_TIP);
+            if (m_captionTipBtn >= 1 && m_captionTipBtn <= 3 && m_hwndCaptionTip) {
+                POINT ptCur = { 0 };
+                GetCursorPos(&ptCur);
+                int htNow = m_tabBar.HitTestCaptionButton(ptCur);
+                int btnNow = (htNow == HTMINBUTTON) ? 1 : ((htNow == HTMAXBUTTON) ? 2 : ((htNow == HTCLOSE) ? 3 : 0));
+                if (btnNow == m_captionTipBtn) {
+                    auto& i18n = I18n::Get();
+                    if (btnNow == 1) {
+                        m_captionTipText = i18n.Pick(L"最小化", L"最小化", L"Minimize", L"最小化");
+                    } else if (btnNow == 2) {
+                        m_captionTipText = IsZoomed(hwnd)
+                            ? i18n.Pick(L"向下还原 (悬停可分屏)", L"向下還原 (懸停可分割)", L"Restore Down", L"元に戻す (縮小)")
+                            : i18n.Pick(L"最大化 (悬停可分屏)", L"最大化 (懸停可分割)", L"Maximize", L"最大化");
+                    } else {
+                        m_captionTipText = i18n.Pick(L"关闭", L"關閉", L"Close", L"閉じる");
+                    }
+                    RECT rcBtn = m_tabBar.GetCaptionButtonScreenRect(btnNow);
+                    TOOLINFOW ti = { sizeof(ti) };
+                    ti.hwnd = hwnd;
+                    ti.uId = 1;
+                    ti.lpszText = (LPWSTR)m_captionTipText.c_str();
+                    SendMessageW(m_hwndCaptionTip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+                    int tipX = rcBtn.left;
+                    int tipY = rcBtn.bottom + Theme::Get().Scale(6, hwnd);
+                    SendMessageW(m_hwndCaptionTip, TTM_TRACKPOSITION, 0, MAKELPARAM(tipX, tipY));
+                    SendMessageW(m_hwndCaptionTip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&ti);
+                } else {
+                    m_captionTipBtn = 0;
+                }
+            }
+            return 0;
+        }
         if (wParam == 901) {
             KillTimer(hwnd, 901);
             ShellUtils::ClearDriveIconCache();
@@ -3553,25 +3810,103 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     case WM_NCHITTEST: {
-        if (!Config::Get().showMenuBar && !IsZoomed(hwnd)) {
-            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            RECT rcWindow;
-            GetWindowRect(hwnd, &rcWindow);
-            int border = GetSystemMetrics(SM_CXPADDEDBORDER) + GetSystemMetrics(SM_CXSIZEFRAME);
-            if (pt.y < rcWindow.top + border) {
-                if (pt.x < rcWindow.left + border * 2) return HTTOPLEFT;
-                if (pt.x > rcWindow.right - border * 2) return HTTOPRIGHT;
-                return HTTOP;
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        if (!Config::Get().showMenuBar) {
+            // Check top/side resize borders first when not maximized
+            if (!IsZoomed(hwnd)) {
+                RECT rcWindow;
+                GetWindowRect(hwnd, &rcWindow);
+                int border = GetSystemMetrics(SM_CXPADDEDBORDER) + GetSystemMetrics(SM_CXSIZEFRAME);
+                if (pt.y < rcWindow.top + border) {
+                    if (pt.x < rcWindow.left + border * 2) return HTTOPLEFT;
+                    if (pt.x > rcWindow.right - border * 2) return HTTOPRIGHT;
+                    return HTTOP;
+                }
+                if (pt.y > rcWindow.bottom - border) {
+                    if (pt.x < rcWindow.left + border * 2) return HTBOTTOMLEFT;
+                    if (pt.x > rcWindow.right - border * 2) return HTBOTTOMRIGHT;
+                    return HTBOTTOM;
+                }
+                if (pt.x < rcWindow.left + border) return HTLEFT;
+                if (pt.x > rcWindow.right - border) return HTRIGHT;
             }
-            if (pt.y > rcWindow.bottom - border) {
-                if (pt.x < rcWindow.left + border * 2) return HTBOTTOMLEFT;
-                if (pt.x > rcWindow.right - border * 2) return HTBOTTOMRIGHT;
-                return HTBOTTOM;
-            }
-            if (pt.x < rcWindow.left + border) return HTLEFT;
-            if (pt.x > rcWindow.right - border) return HTRIGHT;
+            // Return HTMINBUTTON/HTMAXBUTTON/HTCLOSE so Windows 11 natively displays Snap Layouts!
+            int capHt = m_tabBar.HitTestCaptionButton(pt);
+            if (capHt != 0) return capHt;
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    case WM_NCMOUSEMOVE: {
+        if (!Config::Get().showMenuBar) {
+            int ht = (int)wParam;
+            int btn = (ht == HTMINBUTTON) ? 1 : ((ht == HTMAXBUTTON) ? 2 : ((ht == HTCLOSE) ? 3 : 0));
+            m_tabBar.SetCaptionHover(btn, m_pressedCaptionBtn != 0 && m_pressedCaptionBtn == btn);
+            if (btn != 0) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_NONCLIENT | TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                UpdateCaptionTooltip(btn);
+            } else {
+                HideCaptionTooltip();
+            }
+            if (btn != 0) return 0;
+        }
+        break;
+    }
+    case WM_NCMOUSELEAVE: {
+        m_pressedCaptionBtn = 0;
+        m_tabBar.SetCaptionHover(0, false);
+        HideCaptionTooltip();
+        return 0;
+    }
+    case WM_NCLBUTTONDOWN: {
+        if (!Config::Get().showMenuBar) {
+            int ht = (int)wParam;
+            if (ht == HTMINBUTTON || ht == HTMAXBUTTON || ht == HTCLOSE) {
+                HideCaptionTooltip();
+                m_pressedCaptionBtn = (ht == HTMINBUTTON) ? 1 : ((ht == HTMAXBUTTON) ? 2 : 3);
+                m_tabBar.SetCaptionHover(m_pressedCaptionBtn, true);
+                return 0; // Suppress classic non-client button rendering
+            }
+        }
+        break;
+    }
+    case WM_NCLBUTTONUP: {
+        if (!Config::Get().showMenuBar) {
+            int ht = (int)wParam;
+            if (ht == HTMINBUTTON || ht == HTMAXBUTTON || ht == HTCLOSE) {
+                m_pressedCaptionBtn = 0;
+                m_tabBar.SetCaptionHover(0, false);
+                HideCaptionTooltip();
+                if (ht == HTMINBUTTON) {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                } else if (ht == HTMAXBUTTON) {
+                    ReleaseQuickPopupTopmost();
+                    m_quickPopupSavedValid = false;
+                    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                } else if (ht == HTCLOSE) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                return 0;
+            }
+        }
+        m_pressedCaptionBtn = 0;
+        break;
+    }
+    case WM_HOTKEY: {
+        if ((int)wParam == HOTKEY_QUICK_POPUP) {
+            TriggerQuickPopup();
+            return 0;
+        }
+        break;
+    }
+    case WM_ACTIVATE: {
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            m_pressedCaptionBtn = 0;
+            m_tabBar.SetCaptionHover(0, false);
+            HideCaptionTooltip();
+            ReleaseQuickPopupTopmost();
+        }
+        break;
     }
     case WM_NCPAINT:
     case WM_NCACTIVATE: {
@@ -3704,8 +4039,8 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rcClient;
         GetClientRect(hwnd, &rcClient);
-        int tabH = Theme::Get().Scale(36, hwnd);
-        int toolbarH = Theme::Get().Scale(38, hwnd);
+        int tabH = Theme::Get().Scale(38, hwnd);
+        int toolbarH = Theme::Get().Scale(40, hwnd);
         RECT rcToolbar = { 0, tabH, rcClient.right, tabH + toolbarH };
         FillRect(hdc, &rcToolbar, Theme::Get().BrushSurface());
 
@@ -3818,7 +4153,7 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             GetClientRect(hwnd, &rcClient);
             int totalW = rcClient.right - rcClient.left;
             int rightMargin = Theme::Get().Scale(6, hwnd);
-            int btnW = Theme::Get().Scale(36, hwnd);
+            int btnW = Theme::Get().Scale(38, hwnd);
             int spacing = Theme::Get().Scale(3, hwnd);
             int rightBtnsW = Config::Get().showToolbarStandard ? (spacing * 2 + btnW * 3 + spacing * 2) : 0;
 
@@ -3834,8 +4169,8 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             if (unscaled > 700) unscaled = 700;
             Config::Get().filterBarWidth = unscaled;
             LayoutAll();
-            int tabH = Theme::Get().Scale(36, hwnd);
-            int toolbarH = Theme::Get().Scale(38, hwnd);
+            int tabH = Theme::Get().Scale(38, hwnd);
+            int toolbarH = Theme::Get().Scale(40, hwnd);
             RECT rcToolbar = { 0, tabH, totalW, tabH + toolbarH };
             RedrawWindow(hwnd, &rcToolbar, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             return 0;
@@ -3872,10 +4207,19 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         LayoutAll();
         return 0;
 
+    case WM_EXITSIZEMOVE:
+        // User explicitly moved or resized the window — respect their new geometry
+        m_quickPopupSavedValid = false;
+        break;
+
     case WM_SYSCOMMAND: {
         UINT cmd = (wParam & 0xFFF0);
+        if (cmd == SC_MAXIMIZE) {
+            ReleaseQuickPopupTopmost();
+            m_quickPopupSavedValid = false;
+        }
         if (cmd == SC_MINIMIZE) {
-            m_wasMaximizedBeforeTray = (IsZoomed(hwnd) != FALSE);
+            m_wasMaximizedBeforeTray = m_quickPopupSavedValid ? m_quickPopupWasMaximized : (IsZoomed(hwnd) != FALSE);
             if (Config::Get().minimizeToTray) {
                 AddTrayIcon();
                 ShowWindow(hwnd, SW_HIDE);
@@ -3975,8 +4319,8 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         POINT ptClient = pt;
         ScreenToClient(hwnd, &ptClient);
-        int tabH = Theme::Get().Scale(36, hwnd);
-        int toolbarH = Theme::Get().Scale(38, hwnd);
+        int tabH = Theme::Get().Scale(38, hwnd);
+        int toolbarH = Theme::Get().Scale(40, hwnd);
         if (ptClient.y >= tabH && ptClient.y <= tabH + toolbarH) {
             ShowToolbarContextMenu(pt);
             return 0;
@@ -4003,11 +4347,35 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
     case WM_SETTINGCHANGE: {
         if (lParam && wcscmp((const wchar_t*)lParam, L"ImmersiveColorSet") == 0) {
-            Theme::Get().Initialize();
-            Theme::Get().ApplyToWindow(m_hwnd);
-            InvalidateRect(m_hwnd, nullptr, TRUE);
+            SyncThemeFromConfig();
         }
         return 0;
+    }
+
+    case WM_THEMECHANGED: {
+        if (!m_inApplyTheme) {
+            SyncThemeFromConfig();
+        }
+        return 0;
+    }
+
+    case WM_POWERBROADCAST: {
+        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            SyncThemeFromConfig();
+        }
+        break;
+    }
+
+    case WM_WTSSESSION_CHANGE: {
+        if (wParam == WTS_SESSION_UNLOCK) {
+            SyncThemeFromConfig();
+        }
+        break;
+    }
+
+    case WM_DISPLAYCHANGE: {
+        SyncThemeFromConfig();
+        break;
     }
 
     case WM_DPICHANGED: {
@@ -4021,7 +4389,7 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
     case WM_CLOSE: {
         if (!m_forceClose && Config::Get().closeToTray) {
-            m_wasMaximizedBeforeTray = (IsZoomed(hwnd) != FALSE);
+            m_wasMaximizedBeforeTray = m_quickPopupSavedValid ? m_quickPopupWasMaximized : (IsZoomed(hwnd) != FALSE);
             AddTrayIcon();
             ShowWindow(hwnd, SW_HIDE);
             return 0;
@@ -4043,11 +4411,21 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             ShellUtils::WaitForActiveFileOperations(5000);
         }
         bool wasHiddenInTray = m_hasTrayIcon || !IsWindowVisible(hwnd);
-        bool wasMaximized = wasHiddenInTray ? m_wasMaximizedBeforeTray : (IsZoomed(hwnd) != FALSE);
+        bool wasMaximized = m_quickPopupSavedValid
+            ? m_quickPopupWasMaximized
+            : (wasHiddenInTray ? m_wasMaximizedBeforeTray : (IsZoomed(hwnd) != FALSE));
 
         Config& cfg = Config::Get();
         WINDOWPLACEMENT wp = { sizeof(wp) };
-        if (GetWindowPlacement(hwnd, &wp)) {
+        if (m_quickPopupSavedValid &&
+            (m_quickPopupSavedNormalRect.right - m_quickPopupSavedNormalRect.left) >= 400 &&
+            (m_quickPopupSavedNormalRect.bottom - m_quickPopupSavedNormalRect.top) >= 300) {
+            cfg.window.x = m_quickPopupSavedNormalRect.left;
+            cfg.window.y = m_quickPopupSavedNormalRect.top;
+            cfg.window.width = m_quickPopupSavedNormalRect.right - m_quickPopupSavedNormalRect.left;
+            cfg.window.height = m_quickPopupSavedNormalRect.bottom - m_quickPopupSavedNormalRect.top;
+            cfg.window.maximized = wasMaximized;
+        } else if (GetWindowPlacement(hwnd, &wp)) {
             cfg.window.x = wp.rcNormalPosition.left;
             cfg.window.y = wp.rcNormalPosition.top;
             cfg.window.width = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
@@ -4125,6 +4503,15 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     case WM_DESTROY:
+        UnregisterHotKey(m_hwnd, HOTKEY_QUICK_POPUP);
+        if (m_wtsRegistered) {
+            WTSUnRegisterSessionNotification(m_hwnd);
+            m_wtsRegistered = false;
+        }
+        if (m_hwndCaptionTip && IsWindow(m_hwndCaptionTip)) {
+            DestroyWindow(m_hwndCaptionTip);
+            m_hwndCaptionTip = nullptr;
+        }
         if (m_shNotifyId != 0) {
             SHChangeNotifyDeregister(m_shNotifyId);
             m_shNotifyId = 0;

@@ -61,7 +61,7 @@ public:
   const std::wstring &GetFilterQuery() const { return m_filterQuery; }
   void SearchRecursive(const std::wstring &rootDir, const std::wstring &query,
                        bool matchCase);
-  void SetViewMode(int mode); // 0: Details, 1: Extra Large, 2: Large, 3: Medium, 4: Small, 5: List, 6: Tiles, 7: Content
+  void SetViewMode(int mode, bool deferLoad = false); // 0: Details, 1: Extra Large, 2: Large, 3: Medium, 4: Small, 5: List, 6: Tiles, 7: Content
   int GetViewMode() const { return m_viewMode; }
   void SetShowHidden(bool show);
   void SetHideDotFiles(bool hide);

@@ -4,10 +4,11 @@
   <img src="NeoMDIE.svg" width="128" height="128" alt="NeoMDIE Logo" />
 </p>
 
-> **复活二十年未更新的经典多标签资源管理器: MDIE（Multi-Document Interface Explorer），面向 Windows 10 与 Windows 11 进行现代化重塑。**
+> **复活二十年前的经典多标签资源管理器: MDIE（Multi-Document Interface Explorer），面向 Windows 10 与 Windows 11 进行现代化重塑。**
 > 
 > 原版 MDIE 参考：https://cres.s28.xrea.com/soft/mdie.html
-![2pane](https://github.mianao.info/https://raw.githubusercontent.com/harry10086/picx-images-hosting/master/NeoMDIE/2pane.webp)
+
+![NeoMDIE-home](https://github.mianao.info/https://raw.githubusercontent.com/harry10086/picx-images-hosting/master/NeoMDIE/NeoMDIE-home.webp)
 ---
 
 ## 🌟 核心特性
@@ -25,10 +26,13 @@
     - 按住 Alt 拖放：在目标位置 创建快捷方式 (LINK)（光标显示小箭头）。
 - 🌲 **目录树与文件列表双向自动同步 (Tree Auto-Sync)**：启动默认展示左侧树状导航，列表导航到任意子文件夹时，左侧目录树自动展开并高亮对应节点。
 - 🔗 **多窗口同步浏览**：支持相对路径同步的浏览方式，同时浏览不同路径下的相同内容目录时，两个窗口同步动作。并有脚本支持双目录比较。
+![NeoMDIE-2](https://github.mianao.info/https://raw.githubusercontent.com/harry10086/picx-images-hosting/master/NeoMDIE/NeoMDIE-2.webp)
 - 📑 **现代化多标签页浏览 (Tabs)**：支持平滑拖拽重排、中键点击关闭、双击新建/关闭、历史后退/前进、会话状态记忆与自动恢复。提供右键标签菜单：**固定/锁定标签页**（防误关）、关闭其他标签、关闭右侧标签、复制路径等。支持 **标签页<->分栏** 拖拽合并和拆分。
 - ⚙️ **多选项卡综合设置面板 (Settings Dialog)**：提供 5 大功能配置分页（[常规]、[文件列表]、[鼠标手势]、[多栏分屏]、[界面外观]），支持深色/浅色主题、默认视图、手势速查等全面设置。
+![NeoMDIE-set0](https://github.mianao.info/https://raw.githubusercontent.com/harry10086/picx-images-hosting/master/NeoMDIE/NeoMDIE-set0.webp)
 - 🪟 **MDIE 原生级多栏多屏分屏矩阵 (Multi-Pane Grid)**：
   - 支持 **🗖 单栏 (1x1)**、**⫾ 左右双栏 (1x2)**、**⫽ 上下双栏 (2x1)**、**⊞ 田字四分屏 (2x2)**、**⧉ 1左2右三分屏 (1+2)**！
+  ![NeoMDIE-3](https://github.mianao.info/https://raw.githubusercontent.com/harry10086/picx-images-hosting/master/NeoMDIE/NeoMDIE-3.webp)
   - **独立窗格标题栏**：每个分屏均配备顶部路径栏、最大化/还原 `[🗖]` 与关闭 `[✕]` 操作按钮。
   - **无级拖动调节**：分屏分割条支持实时鼠标拖拽调整宽度/高度比例，双击分割条快速恢复 50%/50% 对称布局。
   - 拥有**活动窗格高亮边框**指示，点击任意分屏即刻切换焦点，标签栏与路径栏实时响应。
@@ -38,7 +42,7 @@
 - 👁️ **Windows 原生文档预览窗格 (Preview Pane)**：按下 `Alt+P` 即可呼出预览窗格，原生对接 Windows `IPreviewHandler` 接口，无缝预览 PDF、Office (Word/Excel/PPT)、图片、音频及各类纯文本代码文件，由系统沙箱进程托管，主程序零崩坏风险。
 - 📜 **现代化 JavaScript 扩展脚本引擎**：支持通过编写 `.js` 脚本为 NeoMDIE 扩展功能，提供头部元信息配置（自定义快捷键、注入菜单、工具栏按钮），按 `F12` 可调出脚本调试控制台。
 - 🎨 **Win10 / Win11 原生暗黑模式与 Fluent 视觉**：支持跟随系统主题自动切换浅色/深色模式，原生适配沉浸式深色标题栏（DWM Immersive Dark Mode）与高分屏（Per-Monitor V2 DPI Awareness）。
-
+![NeoMDIE-icon](https://github.mianao.info/https://raw.githubusercontent.com/harry10086/picx-images-hosting/master/NeoMDIE/NeoMDIE-icon.webp)
 ---
 
 ## 🖱️ 鼠标手势指南

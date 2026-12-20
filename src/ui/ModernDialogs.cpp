@@ -16,7 +16,7 @@
 
 namespace ModernDialogs {
 
-static const wchar_t* CURRENT_VERSION = L"v1.2.0";
+static const wchar_t* CURRENT_VERSION = L"v1.2.1";
 static const wchar_t* REPO_URL = L"https://github.com/harry10086/NeoMDIE";
 static const wchar_t* RELEASES_URL = L"https://github.com/harry10086/NeoMDIE/releases";
 static const wchar_t* AUTHOR_URL = L"https://mianao.info";
@@ -202,7 +202,7 @@ static LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         Theme::DrawSmoothRoundRect(memDC, rcPill, Theme::Get().Scale(11, hwnd), pillBg, Theme::Get().ClrAccent(), 1.0f);
         SelectObject(memDC, hBoldFont);
         SetTextColor(memDC, Theme::Get().ClrAccent());
-        DrawTextW(memDC, L"v1.2.0 (x64)", -1, &rcPill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(memDC, L"v1.2.1 (x64)", -1, &rcPill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // Subtitle
         SelectObject(memDC, hUiFont);
@@ -635,26 +635,31 @@ static bool ApplyUpdateAndTriggerRestart(const std::wstring& tempExePath, std::w
     std::wstring curExe(curExeBuf);
     std::wstring oldExe = curExe + L".old";
 
-    DeleteFileW(oldExe.c_str());
-    if (!MoveFileExW(curExe.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        outErr = i18n.Pick(L"无法替换当前程序文件，请确认程序目录具有写入权限。", L"無法取代目前程式檔案，請確認程式目錄具有寫入權限。", L"Cannot replace current executable. Check write permissions.", L"現在の実行ファイルを置換できません。書き込み権限を確認してください。");
-        return false;
-    }
-
-    if (!MoveFileExW(tempExePath.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        // Roll back immediately so user never loses NeoMDIE.exe
-        MoveFileExW(oldExe.c_str(), curExe.c_str(), MOVEFILE_REPLACE_EXISTING);
-        outErr = i18n.Pick(L"写入新版本文件失败，已自动回滚旧版本。", L"寫入新版本檔案失敗，已自動還原舊版本。", L"Failed to install new executable; rolled back safely.", L"新バージョンの配置に失敗しました。旧バージョンに戻しました。");
-        return false;
-    }
-
-    // Launch a silent helper to wait for this PID to exit, delete .old, and launch the updated NeoMDIE.exe
+    // Exit-first + retry-replace via a hidden helper process:
+    // Avoids MoveFileExW failures when Windows Defender / AV / shell holds a non-delete-shared handle
+    // on the running NeoMDIE.exe. The current process exits immediately after spawning the helper;
+    // the helper waits for this PID to exit, retries replacing curExe with tempExePath, and relaunches curExe.
     DWORD pid = GetCurrentProcessId();
-    std::wstring psScript = L"Wait-Process -Id " + std::to_wstring(pid) +
-                            L" -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; "
-                            L"Remove-Item -LiteralPath '" + EscapePowerShellSingleQuoted(oldExe) +
-                            L"' -Force -ErrorAction SilentlyContinue; "
-                            L"Start-Process -FilePath '" + EscapePowerShellSingleQuoted(curExe) + L"'";
+    std::wstring psCur = EscapePowerShellSingleQuoted(curExe);
+    std::wstring psTmp = EscapePowerShellSingleQuoted(tempExePath);
+    std::wstring psOld = EscapePowerShellSingleQuoted(oldExe);
+
+    std::wstring psScript =
+        L"$cur='" + psCur + L"';$tmp='" + psTmp + L"';$old='" + psOld + L"';"
+        L"Wait-Process -Id " + std::to_wstring(pid) + L" -Timeout 15 -ErrorAction SilentlyContinue;"
+        L"Start-Sleep -Milliseconds 300;"
+        L"Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue;"
+        L"for($i=0;$i -lt 25;$i++){"
+            L"try{"
+                L"if(Test-Path -LiteralPath $cur){try{(Get-Item -LiteralPath $cur -Force).Attributes='Normal'}catch{}}"
+                L"Move-Item -LiteralPath $tmp -Destination $cur -Force -ErrorAction Stop;"
+                L"break"
+            L"}catch{"
+                L"Start-Sleep -Milliseconds 300"
+            L"}"
+        L"};"
+        L"Start-Process -FilePath $cur";
+
     std::wstring cmdLine = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + psScript + L"\"";
 
     STARTUPINFOW si = { sizeof(si) };
@@ -669,9 +674,19 @@ static bool ApplyUpdateAndTriggerRestart(const std::wstring& tempExePath, std::w
         return true;
     }
 
-    // Fallback: directly start the new exe if PowerShell is unavailable
-    ShellExecuteW(nullptr, L"open", curExe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return true;
+    // Fallback to cmd.exe if PowerShell is unavailable
+    std::wstring fallbackCmd =
+        L"cmd.exe /c \"timeout /t 1 /nobreak >nul & move /y \"" + tempExePath + L"\" \"" + curExe + L"\" >nul & start \"\" \"" + curExe + L"\"\"";
+    std::vector<wchar_t> fbBuf(fallbackCmd.begin(), fallbackCmd.end());
+    fbBuf.push_back(L'\0');
+    if (CreateProcessW(nullptr, fbBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+
+    outErr = i18n.Pick(L"无法启动更新替换进程，请前往 Releases 手动下载替换。", L"無法啟動更新取代程序，請前往 Releases 手動下載取代。", L"Failed to launch updater helper. Please download manually from Releases.", L"更新置換プロセスを起動できませんでした。Releases から手動で更新してください。");
+    return false;
 }
 
 static void StartAsyncUpdateDownload(HWND hwndDlg,

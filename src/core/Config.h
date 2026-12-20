@@ -153,6 +153,13 @@ public:
     int64_t lastUpdateCheckTime = 0;
     std::wstring skippedUpdateVersion;
 
+    // Quick popup global hotkey (centered, restored size, temporary topmost)
+    bool quickPopupEnabled = true;
+    bool quickPopupCtrl = true;
+    bool quickPopupAlt = true;
+    bool quickPopupShift = false;
+    std::wstring quickPopupKey = L"Space";
+
     // Per-folder settings and global fallback column widths
     std::unordered_map<int, int> columnWidths;
     std::unordered_map<std::wstring, FolderViewSettings> folderViewMap;

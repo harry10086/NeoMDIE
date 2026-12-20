@@ -75,6 +75,7 @@ struct LinkItem {
     std::wstring name;
     std::wstring path;
     COLORREF color = 0; // 0 = default, otherwise custom RGB
+    std::wstring group; // empty = top-level ungrouped, otherwise group name
 };
 
 namespace Util {

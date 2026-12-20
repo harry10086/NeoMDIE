@@ -69,6 +69,12 @@ public:
   void SetLeftOffset(int offset) { m_leftOffset = offset; }
   int GetLeftOffset() const { return m_leftOffset; }
 
+  // Native caption button integration (enables Win11 Snap Layouts on HTMAXBUTTON)
+  int HitTestCaptionButton(POINT ptScreen) const;
+  void SetCaptionHover(int btn, bool pressed = false);
+  int GetCaptionHover() const { return m_hoverCaptionBtn; }
+  RECT GetCaptionButtonScreenRect(int btn) const;
+
   void UpdateLayout(int width, int height);
   void EnsureTabVisible(int index);
   void ScrollBy(int delta);
@@ -100,6 +106,7 @@ private:
   RECT m_rcMaxBtn = {0};
   RECT m_rcCloseBtn = {0};
   int m_hoverCaptionBtn = 0;
+  bool m_pressedCaptionBtn = false;
   std::vector<TabItem> m_tabs;
   std::vector<std::wstring> m_closedHistory;
   int m_activeIndex = -1;

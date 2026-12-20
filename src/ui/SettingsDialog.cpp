@@ -82,6 +82,11 @@ static HWND s_hChkCloseToTray = nullptr;
 static HWND s_hChkSingleInstance = nullptr;
 static HWND s_hChkReplaceExplorer = nullptr;
 static HWND s_hChkAutoCheckUpdates = nullptr;
+static HWND s_hChkQuickPopup = nullptr;
+static HWND s_hQpCtrl = nullptr;
+static HWND s_hQpAlt = nullptr;
+static HWND s_hQpShift = nullptr;
+static HWND s_hQpKeyCombo = nullptr;
 
 // Page 1: Window Actions (Target + 5 action triggers)
 static HWND s_hActionTargetCombo = nullptr;
@@ -781,6 +786,46 @@ void SettingsDialog::CreateControls(HWND hwnd) {
 
   s_hChkAutoCheckUpdates = createChk(0, i18n.Pick(L"启动时自动检查新版本并弹出提醒", L"啟動時自動檢查新版本並彈出提醒", L"Automatically check for updates on startup", L"起動時に新しいバージョンを自動確認して通知する"),
                                      y0, 307, cfg.autoCheckUpdates);
+  y0 += lineH + spacing * 2;
+
+  createLabel(0, i18n.Pick(L"全局呼出快捷键 (居中、恢复窗口大小并临时置顶，便于拖拽文件):", L"全域喚出快捷鍵 (置中、還原視窗大小並暫時置頂，便於拖曳檔案):", L"Global Quick Popup Hotkey (centered, restored size, temporary topmost):", L"グローバル呼び出しショートカット (中央・通常サイズ・一時最前面):"),
+              marginX, y0, contentW, lineH, true);
+  y0 += lineH + spacing;
+
+  s_hChkQuickPopup = createChk(0, i18n.Pick(L"启用全局呼出快捷键", L"啟用全域喚出快捷鍵", L"Enable global popup hotkey", L"グローバル呼び出しを有効にする"),
+                               y0, 308, cfg.quickPopupEnabled);
+  y0 += lineH + spacing;
+
+  int qpX = marginX + Theme::Get().Scale(8, hwnd);
+  int modW = Theme::Get().Scale(68, hwnd);
+  auto createQpMod = [&](const wchar_t* label, int id, bool checked, int xPos) {
+      HWND h = CreateWindowExW(0, L"BUTTON", label,
+          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+          xPos, y0 + Theme::Get().Scale(2, hwnd), modW, lineH,
+          hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
+      SendMessageW(h, WM_SETFONT, (WPARAM)hFont, TRUE);
+      SendMessageW(h, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+      if (Theme::Get().IsDarkMode()) {
+          Theme::Get().ApplyToWindow(h);
+          SetWindowTheme(h, L"", L"");
+      }
+      return addCtrl(0, h);
+  };
+  s_hQpCtrl  = createQpMod(L"Ctrl",  309, cfg.quickPopupCtrl,  qpX);
+  s_hQpAlt   = createQpMod(L"Alt",   313, cfg.quickPopupAlt,   qpX + modW);
+  s_hQpShift = createQpMod(L"Shift", 314, cfg.quickPopupShift, qpX + modW * 2);
+
+  s_hQpKeyCombo = createCombo(0, qpX + modW * 3 + Theme::Get().Scale(6, hwnd), y0, 315, 110);
+  static const wchar_t* s_qpKeys[] = {
+      L"Space", L"Tab", L"E", L"F", L"Q", L"D", L"O", L"X",
+      L"F1", L"F2", L"F3", L"F4", L"F6", L"F7", L"F8", L"F9", L"F10", L"F11", L"F12"
+  };
+  int qpSel = 0;
+  for (size_t k = 0; k < sizeof(s_qpKeys) / sizeof(s_qpKeys[0]); ++k) {
+      SendMessageW(s_hQpKeyCombo, CB_ADDSTRING, 0, (LPARAM)s_qpKeys[k]);
+      if (_wcsicmp(cfg.quickPopupKey.c_str(), s_qpKeys[k]) == 0) qpSel = (int)k;
+  }
+  SendMessageW(s_hQpKeyCombo, CB_SETCURSEL, qpSel, 0);
 
   // ----------------------------------------------------
   // Page 1: 窗口动作设置 (Window Actions - Pure Labels)
@@ -1367,6 +1412,17 @@ void SettingsDialog::SaveSettings(HWND hwnd) {
   bool replaceExp = (SendMessageW(s_hChkReplaceExplorer, BM_GETCHECK, 0, 0) == BST_CHECKED);
   ShellUtils::SetExplorerReplaced(replaceExp);
   cfg.autoCheckUpdates = (SendMessageW(s_hChkAutoCheckUpdates, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.quickPopupEnabled = (SendMessageW(s_hChkQuickPopup, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.quickPopupCtrl = (SendMessageW(s_hQpCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.quickPopupAlt = (SendMessageW(s_hQpAlt, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.quickPopupShift = (SendMessageW(s_hQpShift, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  {
+      int kSel = (int)SendMessageW(s_hQpKeyCombo, CB_GETCURSEL, 0, 0);
+      wchar_t kBuf[32] = { 0 };
+      if (kSel >= 0 && SendMessageW(s_hQpKeyCombo, CB_GETLBTEXT, kSel, (LPARAM)kBuf) > 0) {
+          cfg.quickPopupKey = kBuf;
+      }
+  }
 
   // Page 1: Window Actions
   SaveActionCombosForCurrentTarget();

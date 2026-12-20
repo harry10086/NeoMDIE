@@ -103,6 +103,15 @@ void Config::Load() {
         GetPrivateProfileStringW(secGeneral, L"SkippedUpdateVersion", L"", skipBuf, 64, m_iniPath.c_str());
         skippedUpdateVersion = skipBuf;
     }
+    quickPopupEnabled = GetPrivateProfileIntW(secGeneral, L"QuickPopupEnabled", 1, m_iniPath.c_str()) != 0;
+    quickPopupCtrl = GetPrivateProfileIntW(secGeneral, L"QuickPopupCtrl", 1, m_iniPath.c_str()) != 0;
+    quickPopupAlt = GetPrivateProfileIntW(secGeneral, L"QuickPopupAlt", 1, m_iniPath.c_str()) != 0;
+    quickPopupShift = GetPrivateProfileIntW(secGeneral, L"QuickPopupShift", 0, m_iniPath.c_str()) != 0;
+    {
+        wchar_t qpKeyBuf[32] = { 0 };
+        GetPrivateProfileStringW(secGeneral, L"QuickPopupKey", L"Space", qpKeyBuf, 32, m_iniPath.c_str());
+        quickPopupKey = qpKeyBuf[0] ? qpKeyBuf : L"Space";
+    }
     zebraStriping = GetPrivateProfileIntW(secGeneral, L"ZebraStriping", 0, m_iniPath.c_str()) != 0;
     showGridLines = GetPrivateProfileIntW(secGeneral, L"ShowGridLines", 0, m_iniPath.c_str()) != 0;
     auto loadAction = [&](const wchar_t* prefix, TargetActionConfig& tac) {
@@ -143,27 +152,29 @@ void Config::Load() {
     int linkCount = GetPrivateProfileIntW(secLinks, L"Count", -1, m_iniPath.c_str());
     if (linkCount >= 0) {
         for (int i = 0; i < linkCount; ++i) {
-            wchar_t kName[32], kPath[32], kColor[32];
+            wchar_t kName[32], kPath[32], kColor[32], kGroup[32];
             StringCchPrintfW(kName, 32, L"Name%d", i);
             StringCchPrintfW(kPath, 32, L"Path%d", i);
             StringCchPrintfW(kColor, 32, L"Color%d", i);
+            StringCchPrintfW(kGroup, 32, L"Group%d", i);
 
-            wchar_t vName[MAX_PATH], vPath[MAX_PATH];
+            wchar_t vName[MAX_PATH], vPath[MAX_PATH], vGroup[128];
             GetPrivateProfileStringW(secLinks, kName, L"", vName, MAX_PATH, m_iniPath.c_str());
             GetPrivateProfileStringW(secLinks, kPath, L"", vPath, MAX_PATH, m_iniPath.c_str());
+            GetPrivateProfileStringW(secLinks, kGroup, L"", vGroup, 128, m_iniPath.c_str());
             DWORD dwColor = (DWORD)GetPrivateProfileIntW(secLinks, kColor, 0, m_iniPath.c_str());
 
             if (wcslen(vPath) > 0) {
-                links.push_back({ vName, vPath, (COLORREF)dwColor });
+                links.push_back({ vName, vPath, (COLORREF)dwColor, vGroup });
             }
         }
     } else {
         wchar_t userProfile[MAX_PATH];
         if (GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH) > 0) {
-            links.push_back({ I18n::Get().T(StringId::Desktop), std::wstring(userProfile) + L"\\Desktop", 0 });
-            links.push_back({ I18n::Get().T(StringId::Downloads), std::wstring(userProfile) + L"\\Downloads", 0 });
-            links.push_back({ I18n::Get().T(StringId::Documents), std::wstring(userProfile) + L"\\Documents", 0 });
-            links.push_back({ I18n::Get().T(StringId::Pictures), std::wstring(userProfile) + L"\\Pictures", 0 });
+            links.push_back({ I18n::Get().T(StringId::Desktop), std::wstring(userProfile) + L"\\Desktop", 0, L"" });
+            links.push_back({ I18n::Get().T(StringId::Downloads), std::wstring(userProfile) + L"\\Downloads", 0, L"" });
+            links.push_back({ I18n::Get().T(StringId::Documents), std::wstring(userProfile) + L"\\Documents", 0, L"" });
+            links.push_back({ I18n::Get().T(StringId::Pictures), std::wstring(userProfile) + L"\\Pictures", 0, L"" });
         }
     }
 
@@ -489,6 +500,11 @@ void Config::Save() {
     out << L"AutoCheckIntervalHours=" << autoCheckIntervalHours << L"\r\n";
     out << L"LastUpdateCheckTime=" << lastUpdateCheckTime << L"\r\n";
     out << L"SkippedUpdateVersion=" << skippedUpdateVersion << L"\r\n";
+    out << L"QuickPopupEnabled=" << (quickPopupEnabled ? 1 : 0) << L"\r\n";
+    out << L"QuickPopupCtrl=" << (quickPopupCtrl ? 1 : 0) << L"\r\n";
+    out << L"QuickPopupAlt=" << (quickPopupAlt ? 1 : 0) << L"\r\n";
+    out << L"QuickPopupShift=" << (quickPopupShift ? 1 : 0) << L"\r\n";
+    out << L"QuickPopupKey=" << quickPopupKey << L"\r\n";
     out << L"ZebraStriping=" << (zebraStriping ? 1 : 0) << L"\r\n";
     out << L"ShowGridLines=" << (showGridLines ? 1 : 0) << L"\r\n";
     out << L"LockToolbars=" << (lockToolbars ? 1 : 0) << L"\r\n";
@@ -536,6 +552,7 @@ void Config::Save() {
         out << L"Name" << i << L"=" << links[i].name << L"\r\n";
         out << L"Path" << i << L"=" << links[i].path << L"\r\n";
         out << L"Color" << i << L"=" << (DWORD)links[i].color << L"\r\n";
+        out << L"Group" << i << L"=" << links[i].group << L"\r\n";
     }
     out << L"\r\n";
 

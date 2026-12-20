@@ -83,6 +83,12 @@ private:
     void UpdateWindowTitle(const std::wstring& path);
     void LayoutCenterArea();
     void ApplyTheme();
+    void SyncThemeFromConfig();
+    void RegisterQuickPopupHotKey();
+    void TriggerQuickPopup();
+    void ReleaseQuickPopupTopmost();
+    void UpdateCaptionTooltip(int btn);
+    void HideCaptionTooltip();
     void OnSettingsApplied();
     void AddTrayIcon();
     void RemoveTrayIcon();
@@ -90,6 +96,18 @@ private:
     bool m_hasTrayIcon = false;
     bool m_forceClose = false;
     bool m_wasMaximizedBeforeTray = false;
+    bool m_isQuickPopupTopmost = false;
+    bool m_quickPopupSavedValid = false;
+    bool m_quickPopupWasMaximized = false;
+    RECT m_quickPopupSavedNormalRect = { 0 };
+    bool m_wtsRegistered = false;
+    bool m_inApplyTheme = false;
+    int m_pressedCaptionBtn = 0;
+    int m_captionTipBtn = 0;
+    HWND m_hwndCaptionTip = nullptr;
+    std::wstring m_captionTipText;
+    static const int HOTKEY_QUICK_POPUP = 9001;
+    static const UINT_PTR TIMER_CAPTION_TIP = 7701;
     HACCEL m_hAccel = nullptr;
 
     HWND m_hwnd = nullptr;

@@ -595,7 +595,7 @@ void TabBar::EnsureTabVisible(int index) {
   int visibleRight = totalWidth - rightReservedW;
   int startX = m_leftOffset + Theme::Get().Scale(4, m_hwnd);
 
-  int minTabWidth = Theme::Get().Scale(90, m_hwnd);
+  int minTabWidth = Theme::Get().Scale(104, m_hwnd);
   int spacing = Theme::Get().Scale(2, m_hwnd);
 
   int tabVirtLeft = startX + index * (minTabWidth + spacing);
@@ -626,17 +626,17 @@ void TabBar::RecalcLayout() {
   int totalWidth = rcClient.right - rcClient.left;
   int h = rcClient.bottom - rcClient.top;
 
-  int newTabBtnWidth = Theme::Get().Scale(24, m_hwnd);
-  int newTabBtnHeight = Theme::Get().Scale(24, m_hwnd);
-  int scrollBtnW = Theme::Get().Scale(22, m_hwnd);
-  int scrollBtnH = Theme::Get().Scale(24, m_hwnd);
+  int newTabBtnWidth = Theme::Get().Scale(28, m_hwnd);
+  int newTabBtnHeight = Theme::Get().Scale(28, m_hwnd);
+  int scrollBtnW = Theme::Get().Scale(28, m_hwnd);
+  int scrollBtnH = Theme::Get().Scale(28, m_hwnd);
   int spacing = Theme::Get().Scale(2, m_hwnd);
   int startX = m_leftOffset + Theme::Get().Scale(4, m_hwnd);
   int tabHeight = h - Theme::Get().Scale(4, m_hwnd);
-  int closeSize = Theme::Get().Scale(16, m_hwnd);
+  int closeSize = Theme::Get().Scale(18, m_hwnd);
 
-  int maxTabWidth = Theme::Get().Scale(200, m_hwnd);
-  int minTabWidth = Theme::Get().Scale(90, m_hwnd);
+  int maxTabWidth = Theme::Get().Scale(210, m_hwnd);
+  int minTabWidth = Theme::Get().Scale(104, m_hwnd);
 
   int capBtnAreaW = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3, m_hwnd) : 0;
   int dragSpacerW = (!Config::Get().showMenuBar) ? Theme::Get().Scale(40, m_hwnd) : 0;
@@ -696,7 +696,7 @@ void TabBar::RecalcLayout() {
     // Overflow! Only now show scroll buttons on the right.
     m_showScrollButtons = true;
 
-    int btnY = Theme::Get().Scale(6, m_hwnd);
+    int btnY = (h - scrollBtnH) / 2;
     int scrollRightEdge = totalWidth - capWidth - Theme::Get().Scale(4, m_hwnd);
     m_rcScrollRight.right = scrollRightEdge;
     m_rcScrollRight.left = m_rcScrollRight.right - scrollBtnW;
@@ -765,7 +765,7 @@ void TabBar::Draw(HDC hdc) {
   int startX = m_leftOffset + Theme::Get().Scale(4, m_hwnd);
   int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3 + 40, m_hwnd) : 0;
   int rightReservedW = capWidth + (m_showScrollButtons
-                           ? (Theme::Get().Scale(22, m_hwnd) * 2 +
+                           ? (Theme::Get().Scale(28, m_hwnd) * 2 +
                               Theme::Get().Scale(10, m_hwnd))
                            : 0);
   int tabVisibleAreaW = w - rightReservedW;
@@ -832,12 +832,33 @@ void TabBar::Draw(HDC hdc) {
       DeleteObject(hbrAccent);
     }
 
-    // Icon
-    int iconY = tab.rc.top + (tab.rc.bottom - tab.rc.top - 16) / 2;
-    int iconX = tab.rc.left + Theme::Get().Scale(8, m_hwnd);
+    // Icon (query actual image list dimensions so text never overlaps at high DPI)
+    int iconW = Theme::Get().Scale(16, m_hwnd);
+    int iconH = Theme::Get().Scale(16, m_hwnd);
     if (himlSmall) {
-      ImageList_Draw(himlSmall, tab.iconIndex, hdcMem, iconX, iconY,
-                     ILD_TRANSPARENT);
+      int cx = 0, cy = 0;
+      if (ImageList_GetIconSize(himlSmall, &cx, &cy) && cx > 0 && cy > 0) {
+        iconW = cx;
+        iconH = cy;
+      }
+    }
+    int maxIconDim = (std::max)(Theme::Get().Scale(16, m_hwnd), (int)(tab.rc.bottom - tab.rc.top) - Theme::Get().Scale(8, m_hwnd));
+    int drawW = iconW;
+    int drawH = iconH;
+    if (drawH > maxIconDim || drawW > maxIconDim) {
+      drawW = maxIconDim;
+      drawH = maxIconDim;
+    }
+    int iconX = tab.rc.left + Theme::Get().Scale(8, m_hwnd);
+    int iconY = tab.rc.top + (tab.rc.bottom - tab.rc.top - drawH) / 2;
+    if (himlSmall) {
+      if (drawW == iconW && drawH == iconH) {
+        ImageList_Draw(himlSmall, tab.iconIndex, hdcMem, iconX, iconY,
+                       ILD_TRANSPARENT);
+      } else {
+        ImageList_DrawEx(himlSmall, tab.iconIndex, hdcMem, iconX, iconY, drawW, drawH,
+                         CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+      }
     }
 
     // Color tag dot for manually tagged tabs
@@ -857,7 +878,7 @@ void TabBar::Draw(HDC hdc) {
 
     // Title
     RECT rcText = tab.rc;
-    rcText.left = iconX + 20;
+    rcText.left = iconX + drawW + Theme::Get().Scale(6, m_hwnd);
     rcText.right = tab.isPinned
                        ? tab.rc.right - Theme::Get().Scale(6, m_hwnd)
                        : (tab.rcClose.left - Theme::Get().Scale(4, m_hwnd));
@@ -955,7 +976,8 @@ void TabBar::Draw(HDC hdc) {
 
     // Minimize button
     if (m_hoverCaptionBtn == 1) {
-      FillRect(hdcMem, &m_rcMinBtn, Theme::Get().BrushHover());
+      HBRUSH hbrMin = m_pressedCaptionBtn ? Theme::Get().BrushSelected() : Theme::Get().BrushHover();
+      FillRect(hdcMem, &m_rcMinBtn, hbrMin);
     }
     SetTextColor(hdcMem, Theme::Get().ClrTextPrimary());
     SetBkMode(hdcMem, TRANSPARENT);
@@ -964,7 +986,8 @@ void TabBar::Draw(HDC hdc) {
 
     // Maximize / Restore button
     if (m_hoverCaptionBtn == 2) {
-      FillRect(hdcMem, &m_rcMaxBtn, Theme::Get().BrushHover());
+      HBRUSH hbrMax = m_pressedCaptionBtn ? Theme::Get().BrushSelected() : Theme::Get().BrushHover();
+      FillRect(hdcMem, &m_rcMaxBtn, hbrMax);
     }
     SetTextColor(hdcMem, Theme::Get().ClrTextPrimary());
     wchar_t maxGlyph[2] = { isMax ? (wchar_t)0xE923 : (wchar_t)0xE922, 0 };
@@ -972,7 +995,7 @@ void TabBar::Draw(HDC hdc) {
 
     // Close button
     if (m_hoverCaptionBtn == 3) {
-      HBRUSH hbrClose = CreateSolidBrush(RGB(232, 17, 35));
+      HBRUSH hbrClose = CreateSolidBrush(m_pressedCaptionBtn ? RGB(200, 14, 30) : RGB(232, 17, 35));
       FillRect(hdcMem, &m_rcCloseBtn, hbrClose);
       DeleteObject(hbrClose);
       SetTextColor(hdcMem, RGB(255, 255, 255));
@@ -1018,9 +1041,9 @@ void TabBar::Draw(HDC hdc) {
               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // Right button '>'
-    int minTabWidth = Theme::Get().Scale(90, m_hwnd);
+    int minTabWidth = Theme::Get().Scale(104, m_hwnd);
     int spacing = Theme::Get().Scale(2, m_hwnd);
-    int newTabBtnWidth = Theme::Get().Scale(24, m_hwnd);
+    int newTabBtnWidth = Theme::Get().Scale(28, m_hwnd);
     int totalContentWidth = startX +
                             (int)m_tabs.size() * (minTabWidth + spacing) +
                             newTabBtnWidth + Theme::Get().Scale(8, m_hwnd);
@@ -1056,9 +1079,51 @@ void TabBar::Draw(HDC hdc) {
   DeleteDC(hdcMem);
 }
 
+int TabBar::HitTestCaptionButton(POINT ptScreen) const {
+  if (!m_hwnd || Config::Get().showMenuBar) return 0;
+  POINT pt = ptScreen;
+  ScreenToClient(m_hwnd, &pt);
+  if (PtInRect(&m_rcMinBtn, pt)) return HTMINBUTTON;
+  if (PtInRect(&m_rcMaxBtn, pt)) return HTMAXBUTTON;
+  if (PtInRect(&m_rcCloseBtn, pt)) return HTCLOSE;
+  return 0;
+}
+
+void TabBar::SetCaptionHover(int btn, bool pressed) {
+  if (m_hoverCaptionBtn != btn || m_pressedCaptionBtn != pressed) {
+    m_hoverCaptionBtn = btn;
+    m_pressedCaptionBtn = pressed;
+    if (m_hwnd) {
+      RECT rcDirty = { m_rcMinBtn.left, 0, m_rcCloseBtn.right, m_rcCloseBtn.bottom };
+      InvalidateRect(m_hwnd, &rcDirty, FALSE);
+    }
+  }
+}
+
+RECT TabBar::GetCaptionButtonScreenRect(int btn) const {
+  RECT rc = { 0 };
+  if (!m_hwnd || Config::Get().showMenuBar) return rc;
+  if (btn == 1) rc = m_rcMinBtn;
+  else if (btn == 2) rc = m_rcMaxBtn;
+  else if (btn == 3) rc = m_rcCloseBtn;
+  else return rc;
+  MapWindowPoints(m_hwnd, nullptr, (POINT*)&rc, 2);
+  return rc;
+}
+
 LRESULT TabBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam,
                               LPARAM lParam) {
   switch (msg) {
+  case WM_NCHITTEST: {
+    if (!Config::Get().showMenuBar) {
+      POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      ScreenToClient(hwnd, &pt);
+      if (PtInRect(&m_rcMinBtn, pt) || PtInRect(&m_rcMaxBtn, pt) || PtInRect(&m_rcCloseBtn, pt)) {
+        return HTTRANSPARENT;
+      }
+    }
+    break;
+  }
   case WM_PAINT: {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -1092,19 +1157,18 @@ LRESULT TabBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam,
     int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3 + 40, hwnd) : 0;
     int rightReservedW =
         capWidth + (m_showScrollButtons
-            ? (Theme::Get().Scale(22, hwnd) * 2 + Theme::Get().Scale(10, hwnd))
+            ? (Theme::Get().Scale(28, hwnd) * 2 + Theme::Get().Scale(10, hwnd))
             : 0);
     int visibleRight = w - rightReservedW;
 
-    int oldCapHover = m_hoverCaptionBtn;
-    m_hoverCaptionBtn = 0;
-    if (!Config::Get().showMenuBar) {
-      if (PtInRect(&m_rcMinBtn, pt)) m_hoverCaptionBtn = 1;
-      else if (PtInRect(&m_rcMaxBtn, pt)) m_hoverCaptionBtn = 2;
-      else if (PtInRect(&m_rcCloseBtn, pt)) m_hoverCaptionBtn = 3;
-    }
-    if (oldCapHover != m_hoverCaptionBtn) {
-      InvalidateRect(hwnd, nullptr, FALSE);
+    // Caption button hover is driven by MainWindow via WM_NCMOUSEMOVE/WM_NCMOUSELEAVE
+    // (enables native Windows 11 Snap Layouts on HTMAXBUTTON).
+    if (m_hoverCaptionBtn != 0 && !Config::Get().showMenuBar) {
+      POINT ptScreen = pt;
+      ClientToScreen(hwnd, &ptScreen);
+      if (HitTestCaptionButton(ptScreen) == 0) {
+        SetCaptionHover(0, false);
+      }
     }
 
     if (m_showScrollButtons) {
@@ -1246,7 +1310,6 @@ LRESULT TabBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam,
     m_hoverNewTab = false;
     m_hoverScrollLeft = false;
     m_hoverScrollRight = false;
-    m_hoverCaptionBtn = 0;
     if (!m_dragging) {
       UpdateTooltip(-1);
       InvalidateRect(hwnd, nullptr, FALSE);
@@ -1301,12 +1364,15 @@ LRESULT TabBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam,
     int capWidth = (!Config::Get().showMenuBar) ? Theme::Get().Scale(46 * 3 + 40, hwnd) : 0;
     int rightReservedW =
         capWidth + (m_showScrollButtons
-            ? (Theme::Get().Scale(22, hwnd) * 2 + Theme::Get().Scale(10, hwnd))
+            ? (Theme::Get().Scale(28, hwnd) * 2 + Theme::Get().Scale(10, hwnd))
             : 0);
     int visibleRight = w - rightReservedW;
 
     if (pt.x < visibleRight) {
-      if (PtInRect(&m_rcNewTab, pt)) {
+      RECT rcNewHit = m_rcNewTab;
+      int touchPad = Theme::Get().Scale(3, hwnd);
+      InflateRect(&rcNewHit, touchPad, touchPad);
+      if (PtInRect(&rcNewHit, pt)) {
         if (onNewTabRequested)
           onNewTabRequested();
         return 0;
@@ -1314,7 +1380,9 @@ LRESULT TabBar::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam,
 
       for (size_t i = 0; i < m_tabs.size(); ++i) {
         if (PtInRect(&m_tabs[i].rc, pt)) {
-          if (PtInRect(&m_tabs[i].rcClose, pt)) {
+          RECT rcCloseHit = m_tabs[i].rcClose;
+          InflateRect(&rcCloseHit, touchPad, touchPad);
+          if (!m_tabs[i].isPinned && PtInRect(&rcCloseHit, pt)) {
             CloseTab((int)i);
             return 0;
           } else {

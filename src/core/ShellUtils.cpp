@@ -1786,7 +1786,6 @@ bool OpenItem(HWND hwnd, const std::wstring& path) {
         PIDLIST_ABSOLUTE pidl = HexToPidl(path);
         if (pidl) {
             SHELLEXECUTEINFOW sei = { sizeof(sei) };
-            sei.cbSize = sizeof(sei);
             sei.fMask = SEE_MASK_IDLIST;
             sei.hwnd = hwnd;
             sei.lpIDList = pidl;
@@ -1796,8 +1795,65 @@ bool OpenItem(HWND hwnd, const std::wstring& path) {
             return ok != FALSE;
         }
     }
-    HINSTANCE hInst = ShellExecuteW(hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return (INT_PTR)hInst > 32;
+
+    // Use default verb (nullptr) so Windows honours all default/UWP associations properly
+    SHELLEXECUTEINFOW sei = { sizeof(sei) };
+    sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_FLAG_DDEWAIT;
+    sei.hwnd = hwnd;
+    sei.lpVerb = nullptr;
+    sei.lpFile = path.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+
+    if (ShellExecuteExW(&sei)) {
+        return true;
+    }
+
+    DWORD err = GetLastError();
+    INT_PTR code = (INT_PTR)sei.hInstApp;
+    bool noAssoc = (err == ERROR_NO_ASSOCIATION || code == SE_ERR_NOASSOC || code == SE_ERR_ASSOCINCOMPLETE);
+
+    if (!noAssoc && err != ERROR_CANCELLED) {
+        // Fallback try explicit "open" verb for legacy shell extensions
+        SHELLEXECUTEINFOW seiOpen = { sizeof(seiOpen) };
+        seiOpen.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_FLAG_DDEWAIT;
+        seiOpen.hwnd = hwnd;
+        seiOpen.lpVerb = L"open";
+        seiOpen.lpFile = path.c_str();
+        seiOpen.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&seiOpen)) {
+            return true;
+        }
+        err = GetLastError();
+        code = (INT_PTR)seiOpen.hInstApp;
+        noAssoc = (err == ERROR_NO_ASSOCIATION || code == SE_ERR_NOASSOC || code == SE_ERR_ASSOCINCOMPLETE);
+    }
+
+    if (noAssoc && !path.empty() && PathFileExistsW(path.c_str()) && !PathIsDirectoryW(path.c_str())) {
+        // Launch native Windows "Open with" app picker dialog
+        OPENASINFO oai = { 0 };
+        oai.pcszFile = path.c_str();
+        oai.pcszClass = nullptr;
+        oai.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+        HRESULT hr = SHOpenWithDialog(hwnd, &oai);
+        if (hr == S_OK || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            return true;
+        }
+        // Fallback via ShellExecuteW "openas" / OpenAs_RunDLL
+        HINSTANCE hAs = ShellExecuteW(hwnd, L"openas", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if ((INT_PTR)hAs > 32) {
+            return true;
+        }
+        std::wstring args = L"shell32.dll,OpenAs_RunDLL " + path;
+        HINSTANCE hRun = ShellExecuteW(hwnd, L"open", L"rundll32.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        return (INT_PTR)hRun > 32;
+    }
+
+    if (err != ERROR_CANCELLED && !noAssoc) {
+        // Retry once with default Shell UI so user sees the OS error if file is missing/corrupt/blocked
+        HINSTANCE hInst = ShellExecuteW(hwnd, nullptr, path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return (INT_PTR)hInst > 32;
+    }
+    return false;
 }
 
 bool ShowItemProperties(HWND hwnd, const std::wstring& path) {
@@ -4117,7 +4173,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.2.0";
+        const std::wstring currentVer = L"v1.2.1";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")
