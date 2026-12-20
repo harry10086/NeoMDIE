@@ -2792,6 +2792,12 @@ void MainWindow::TogglePreview() {
 }
 
 void MainWindow::OnCommand(UINT cmdId) {
+    if (cmdId == ID_FILE_EXIT) {
+        m_forceClose = true;
+        SendMessageW(m_hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+
     FileListView* activeView = m_multiPane.GetActivePane();
     if (!activeView) return;
 

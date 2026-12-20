@@ -323,8 +323,12 @@ void ShowAbout(HWND hwndParent) {
     UpdateWindow(hwndDlg);
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsWindow(hwndDlg)) break;
+    while (IsWindow(hwndDlg)) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
+            if (gm == 0) PostQuitMessage((int)msg.wParam);
+            break;
+        }
         if (!IsDialogMessageW(hwndDlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -371,6 +375,7 @@ struct UpdateDialogState {
     HWND hwndParent = nullptr;
     bool isAutoPrompt = false;
     bool isDownloadError = false;
+    bool shouldExitForUpdate = false;
     UpdateCheckStatus status = UpdateCheckStatus::Checking;
     std::wstring tagName;
     std::wstring htmlUrl = RELEASES_URL;
@@ -646,19 +651,26 @@ static bool ApplyUpdateAndTriggerRestart(const std::wstring& tempExePath, std::w
 
     std::wstring psScript =
         L"$cur='" + psCur + L"';$tmp='" + psTmp + L"';$old='" + psOld + L"';"
-        L"Wait-Process -Id " + std::to_wstring(pid) + L" -Timeout 15 -ErrorAction SilentlyContinue;"
+        L"$dir=Split-Path -Parent $cur;"
+        L"Wait-Process -Id " + std::to_wstring(pid) + L" -Timeout 30 -ErrorAction SilentlyContinue;"
         L"Start-Sleep -Milliseconds 300;"
         L"Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue;"
-        L"for($i=0;$i -lt 25;$i++){"
+        L"for($i=0;$i -lt 30;$i++){"
             L"try{"
                 L"if(Test-Path -LiteralPath $cur){try{(Get-Item -LiteralPath $cur -Force).Attributes='Normal'}catch{}}"
                 L"Move-Item -LiteralPath $tmp -Destination $cur -Force -ErrorAction Stop;"
                 L"break"
             L"}catch{"
-                L"Start-Sleep -Milliseconds 300"
+                L"try{"
+                    L"Copy-Item -LiteralPath $tmp -Destination $cur -Force -ErrorAction Stop;"
+                    L"Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue;"
+                    L"break"
+                L"}catch{"
+                    L"Start-Sleep -Milliseconds 300"
+                L"}"
             L"}"
         L"};"
-        L"Start-Process -FilePath $cur";
+        L"Start-Process -FilePath $cur -WorkingDirectory $dir";
 
     std::wstring cmdLine = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + psScript + L"\"";
 
@@ -674,15 +686,47 @@ static bool ApplyUpdateAndTriggerRestart(const std::wstring& tempExePath, std::w
         return true;
     }
 
-    // Fallback to cmd.exe if PowerShell is unavailable
-    std::wstring fallbackCmd =
-        L"cmd.exe /c \"timeout /t 1 /nobreak >nul & move /y \"" + tempExePath + L"\" \"" + curExe + L"\" >nul & start \"\" \"" + curExe + L"\"\"";
-    std::vector<wchar_t> fbBuf(fallbackCmd.begin(), fallbackCmd.end());
-    fbBuf.push_back(L'\0');
-    if (CreateProcessW(nullptr, fbBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return true;
+    // Fallback to a temporary .cmd helper script if PowerShell is unavailable
+    wchar_t tempDir[MAX_PATH] = { 0 };
+    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+        std::wstring batPath = std::wstring(tempDir) + L"neomdie_update_" + std::to_wstring(pid) + L".cmd";
+        HANDLE hBat = CreateFileW(batPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hBat != INVALID_HANDLE_VALUE) {
+            std::wstring scriptW =
+                L"@echo off\r\n"
+                L"chcp 65001 >nul\r\n"
+                L"set PID=" + std::to_wstring(pid) + L"\r\n"
+                L"set TMPEXE=" + tempExePath + L"\r\n"
+                L"set CUREXE=" + curExe + L"\r\n"
+                L"for /L %%i in (1,1,60) do (\r\n"
+                L"  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul || goto replace\r\n"
+                L"  ping -n 2 127.0.0.1 >nul\r\n"
+                L")\r\n"
+                L":replace\r\n"
+                L"del /f /q \"%CUREXE%.old\" >nul 2>&1\r\n"
+                L"for /L %%j in (1,1,30) do (\r\n"
+                L"  attrib -r \"%CUREXE%\" >nul 2>&1\r\n"
+                L"  move /y \"%TMPEXE%\" \"%CUREXE%\" >nul 2>&1 && goto launch\r\n"
+                L"  copy /y \"%TMPEXE%\" \"%CUREXE%\" >nul 2>&1 && (del /f /q \"%TMPEXE%\" >nul 2>&1 & goto launch)\r\n"
+                L"  ping -n 2 127.0.0.1 >nul\r\n"
+                L")\r\n"
+                L":launch\r\n"
+                L"start \"\" \"%CUREXE%\"\r\n"
+                L"del \"%~f0\" >nul 2>&1\r\n";
+            std::string scriptA = Util::WideToUtf8(scriptW);
+            DWORD written = 0;
+            WriteFile(hBat, scriptA.data(), (DWORD)scriptA.size(), &written, nullptr);
+            CloseHandle(hBat);
+
+            std::wstring fallbackCmd = L"cmd.exe /c \"" + batPath + L"\"";
+            std::vector<wchar_t> fbBuf(fallbackCmd.begin(), fallbackCmd.end());
+            fbBuf.push_back(L'\0');
+            if (CreateProcessW(nullptr, fbBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return true;
+            }
+        }
     }
 
     outErr = i18n.Pick(L"无法启动更新替换进程，请前往 Releases 手动下载替换。", L"無法啟動更新取代程序，請前往 Releases 手動下載取代。", L"Failed to launch updater helper. Please download manually from Releases.", L"更新置換プロセスを起動できませんでした。Releases から手動で更新してください。");
@@ -973,11 +1017,8 @@ static LRESULT CALLBACK UpdateWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             } else if (pDone->success) {
                 std::wstring applyErr;
                 if (ApplyUpdateAndTriggerRestart(pDone->tempExePath, applyErr)) {
-                    HWND hParent = st->hwndParent;
+                    st->shouldExitForUpdate = true;
                     DestroyWindow(hwnd);
-                    if (hParent && IsWindow(hParent)) {
-                        PostMessageW(hParent, WM_COMMAND, ID_FILE_EXIT, 0);
-                    }
                 } else {
                     DeleteFileW(pDone->tempExePath.c_str());
                     st->status = UpdateCheckStatus::Error;
@@ -1312,8 +1353,12 @@ static void RunUpdateDialogModal(HWND hwndParent, UpdateDialogState& st, const w
     UpdateWindow(hwndDlg);
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsWindow(hwndDlg)) break;
+    while (IsWindow(hwndDlg)) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm <= 0) {
+            if (gm == 0) PostQuitMessage((int)msg.wParam);
+            break;
+        }
         if (!IsDialogMessageW(hwndDlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -1322,6 +1367,11 @@ static void RunUpdateDialogModal(HWND hwndParent, UpdateDialogState& st, const w
 
     EnableWindow(hwndParent, TRUE);
     SetForegroundWindow(hwndParent);
+
+    if (st.shouldExitForUpdate && hwndParent && IsWindow(hwndParent)) {
+        // Post forced exit outside the modal loop so it can never be swallowed
+        PostMessageW(hwndParent, WM_COMMAND, ID_FILE_EXIT, 0);
+    }
 }
 
 void ShowCheckUpdates(HWND hwndParent) {
