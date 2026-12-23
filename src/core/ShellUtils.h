@@ -131,6 +131,17 @@ namespace ShellUtils {
 
     bool OpenItem(HWND hwnd, const std::wstring& path);
     bool ShowItemProperties(HWND hwnd, const std::wstring& path);
+    struct ShellContextMenuHandlerInfo {
+        std::wstring clsid;   // Uppercase GUID with braces "{...}" or "SHELL:<verb>"
+        std::wstring name;    // Display/registry name (e.g. "7-Zip", "WinRAR", "Bandizip")
+        std::wstring dllPath; // Resolved InprocServer32 DLL path or command line
+        std::wstring scope;   // Localized scope summary (Files / Folders)
+        bool forFiles = false;
+        bool forFolders = false;
+    };
+    std::vector<ShellContextMenuHandlerInfo> EnumerateInstalledContextMenuHandlers();
+    void InvalidateContextMenuHandlerCache();
+
     bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT ptScreen, std::function<void(int neoCmd, const std::wstring& path)> onCustomCommand = nullptr);
     bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT ptScreen, int currentViewMode = 0, int currentSortCol = 0, bool sortAsc = true, bool foldersFirst = true, std::function<void(int neoCmd, const std::wstring& currentDir)> onCustomCommand = nullptr);
 

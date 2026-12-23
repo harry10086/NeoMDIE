@@ -196,6 +196,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             }
         }
 
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && !skipAccel &&
+            GetAncestor(msg.hwnd, GA_ROOT) == hwnd) {
+            if (mainWin.DismissQuickPopupIfActive()) {
+                continue;
+            }
+        }
+
         HACCEL curAccel = mainWin.GetAcceleratorTable();
         if (!curAccel) curAccel = hAccel;
 

@@ -436,21 +436,30 @@ void MainWindow::ReleaseQuickPopupTopmost() {
     }
 }
 
+bool MainWindow::DismissQuickPopupIfActive() {
+    if (!m_isQuickPopupTopmost || !m_hwnd || !IsWindow(m_hwnd) ||
+        !IsWindowVisible(m_hwnd) || IsIconic(m_hwnd)) {
+        return false;
+    }
+    ReleaseQuickPopupTopmost();
+    bool preserveMax = m_quickPopupSavedValid ? m_quickPopupWasMaximized : (IsZoomed(m_hwnd) != FALSE);
+    m_wasMaximizedBeforeTray = preserveMax;
+    if (Config::Get().minimizeToTray) {
+        AddTrayIcon();
+        ShowWindow(m_hwnd, SW_HIDE);
+    } else {
+        ShowWindow(m_hwnd, SW_MINIMIZE);
+    }
+    return true;
+}
+
 void MainWindow::TriggerQuickPopup() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
 
     // Pressing the hotkey while already popped & focused toggles it away cleanly
     if (m_isQuickPopupTopmost && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd) &&
         GetForegroundWindow() == m_hwnd) {
-        ReleaseQuickPopupTopmost();
-        bool preserveMax = m_quickPopupSavedValid ? m_quickPopupWasMaximized : (IsZoomed(m_hwnd) != FALSE);
-        m_wasMaximizedBeforeTray = preserveMax;
-        if (Config::Get().minimizeToTray) {
-            AddTrayIcon();
-            ShowWindow(m_hwnd, SW_HIDE);
-        } else {
-            ShowWindow(m_hwnd, SW_MINIMIZE);
-        }
+        DismissQuickPopupIfActive();
         return;
     }
 
@@ -1344,9 +1353,7 @@ void MainWindow::CreateControls() {
     };
 
     m_tabBar.onNewTabRequested = [this]() {
-        FileListView* activeView = m_multiPane.GetActivePane();
-        std::wstring cur = activeView ? activeView->GetCurrentPath() : L"This PC";
-        m_tabBar.AddTab(cur, true);
+        m_tabBar.AddTab(L"This PC", true);
     };
 
     m_tabBar.onOpenTerminalRequested = [this](const std::wstring& path) {
@@ -1438,8 +1445,7 @@ void MainWindow::CreateControls() {
         case GestureAction::Refresh: if (activeView) activeView->Refresh(); m_tree.Refresh(); break;
         case GestureAction::CloseTab: m_tabBar.CloseTab(m_tabBar.GetActiveIndex()); break;
         case GestureAction::NewTab: {
-            std::wstring cur = activeView ? activeView->GetCurrentPath() : L"This PC";
-            m_tabBar.AddTab(cur, true);
+            m_tabBar.AddTab(L"This PC", true);
             break;
         }
         case GestureAction::DuplicateTab: OnCommand(ID_FILE_DUPLICATE_TAB); break;
@@ -2834,7 +2840,7 @@ void MainWindow::OnCommand(UINT cmdId) {
         break;
     }
     case IDC_BTN_NEWTAB:
-        m_tabBar.AddTab(activeView->GetCurrentPath(), true);
+        m_tabBar.AddTab(L"This PC", true);
         break;
     case ID_VIEW_TOGGLE_LINKS:
     case 1001: // Toggle Links Bar
@@ -2946,7 +2952,7 @@ void MainWindow::OnCommand(UINT cmdId) {
         break;
 
     case ID_FILE_NEW_TAB:
-        m_tabBar.AddTab(activeView->GetCurrentPath(), true);
+        m_tabBar.AddTab(L"This PC", true);
         BuildMenu();
         break;
     case ID_FILE_CLOSE_TAB:

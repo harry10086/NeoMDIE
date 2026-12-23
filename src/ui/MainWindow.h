@@ -18,6 +18,7 @@ public:
     HWND GetHwnd() const { return m_hwnd; }
     HACCEL GetAcceleratorTable() const { return m_hAccel; }
     void RebuildAccelerators();
+    bool DismissQuickPopupIfActive();
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

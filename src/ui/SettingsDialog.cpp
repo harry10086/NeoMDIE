@@ -122,6 +122,9 @@ static HWND s_hChkCalcSize = nullptr;
 static HWND s_hChkZebraStriping = nullptr;
 static HWND s_hChkGridLines = nullptr;
 static HWND s_hChkItemCheckBoxes = nullptr;
+static HWND s_hChkLightweightMenu = nullptr;
+static HWND s_hBtnWhitelist = nullptr;
+static std::vector<std::wstring> s_tempContextMenuBlacklist;
 
 // Page 6: Search & Filter
 static HWND s_hChkSearchSubfolders = nullptr;
@@ -652,6 +655,371 @@ static LRESULT CALLBACK SettingsHeaderSubclassProc(HWND hwnd, UINT msg, WPARAM w
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+static std::wstring FormatWhitelistButtonText(size_t count) {
+  auto& i18n = I18n::Get();
+  std::wstring base = i18n.Pick(
+      L"扫描并屏蔽卡顿扩展（黑名单）...",
+      L"掃描並封鎖卡頓擴充（黑名單）...",
+      L"Scan & Block Slow Extensions (Blacklist)...",
+      L"拡張ブラックリストを設定...");
+  if (count > 0) {
+    base += i18n.Pick(L" (已屏蔽 ", L" (已封鎖 ", L" (", L" (") + std::to_wstring(count) +
+            i18n.Pick(L" 项)", L" 項)", L" blocked)", L" 件ブロック)");
+  }
+  return base;
+}
+
+static bool IsCommonNetdiskHandler(const ShellUtils::ShellContextMenuHandlerInfo& h) {
+  std::wstring hay = h.name + L" " + h.dllPath;
+  for (auto& ch : hay) ch = (wchar_t)towlower(ch);
+  static const wchar_t* kKeywords[] = {
+      L"baidu", L"baidunetdisk", L"百度",
+      L"quark", L"夸克",
+      L"aliyun", L"aliyundrive", L"adrive", L"阿里云",
+      L"115", L"weiyun", L"微云",
+      L"tianyi", L"天翼", L"ecloud",
+      L"xunlei", L"迅雷",
+      L"ucdisk", L"uc网盘",
+      L"123pan", L"pan123", L"123云盘",
+      L"pikpak"
+  };
+  for (const wchar_t* kw : kKeywords) {
+    if (hay.find(kw) != std::wstring::npos) return true;
+  }
+  return false;
+}
+
+static const wchar_t* WHITELIST_DLG_CLASS = L"NeoMDIE_CtxMenuWhitelistDlg";
+
+struct WhitelistDlgState {
+  HWND hwndOwner = nullptr;
+  HWND hwndList = nullptr;
+  HWND hwndToggleAllBtn = nullptr;
+  std::vector<ShellUtils::ShellContextMenuHandlerInfo> handlers;
+  std::vector<std::wstring> selectedClsids;
+  bool accepted = false;
+  bool done = false;
+};
+
+static bool AreAllWhitelistItemsChecked(HWND hList) {
+  if (!hList) return false;
+  int cnt = ListView_GetItemCount(hList);
+  if (cnt <= 0) return false;
+  for (int i = 0; i < cnt; ++i) {
+    if (!ListView_GetCheckState(hList, i)) return false;
+  }
+  return true;
+}
+
+static void UpdateWhitelistToggleAllButton(WhitelistDlgState* st) {
+  if (!st || !st->hwndToggleAllBtn || !st->hwndList) return;
+  auto& i18n = I18n::Get();
+  int cnt = ListView_GetItemCount(st->hwndList);
+  if (cnt <= 0) {
+    SetWindowTextW(st->hwndToggleAllBtn, i18n.Pick(L"全选", L"全選", L"Select All", L"すべて選択"));
+    EnableWindow(st->hwndToggleAllBtn, FALSE);
+    return;
+  }
+  EnableWindow(st->hwndToggleAllBtn, TRUE);
+  bool allChecked = AreAllWhitelistItemsChecked(st->hwndList);
+  SetWindowTextW(st->hwndToggleAllBtn, allChecked
+      ? i18n.Pick(L"全取消", L"全取消", L"Deselect All", L"すべて解除")
+      : i18n.Pick(L"全选", L"全選", L"Select All", L"すべて選択"));
+}
+
+static LRESULT CALLBACK WhitelistDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  auto* st = (WhitelistDlgState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+  auto closeModalSafely = [&](bool accept) {
+    if (st) {
+      st->accepted = accept;
+      st->done = true;
+      // CRITICAL: re-enable owner BEFORE DestroyWindow so Windows transfers focus
+      // back to SettingsDialog + MainWindow instead of burying MainWindow behind other apps!
+      if (st->hwndOwner && IsWindow(st->hwndOwner)) {
+        EnableWindow(st->hwndOwner, TRUE);
+        HWND hMain = GetWindow(st->hwndOwner, GW_OWNER);
+        if (hMain && IsWindow(hMain)) {
+          SetWindowPos(hMain, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        SetForegroundWindow(st->hwndOwner);
+      }
+    }
+    DestroyWindow(hwnd);
+  };
+  switch (msg) {
+  case WM_NCCREATE: {
+    auto* cs = (CREATESTRUCTW*)lParam;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+    return TRUE;
+  }
+  case WM_CTLCOLORSTATIC: {
+    HDC hdc = (HDC)wParam;
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, Theme::Get().ClrTextPrimary());
+    return (LRESULT)Theme::Get().BrushBackground();
+  }
+  case WM_ERASEBKGND: {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    FillRect((HDC)wParam, &rc, Theme::Get().BrushBackground());
+    return 1;
+  }
+  case WM_NOTIFY: {
+    NMHDR* pnm = (NMHDR*)lParam;
+    if (pnm && st && pnm->hwndFrom == st->hwndList) {
+      if (pnm->code == LVN_GETINFOTIPW) {
+        auto* pTip = (NMLVGETINFOTIPW*)lParam;
+        if (pTip && pTip->iItem >= 0 && pTip->iItem < (int)st->handlers.size()) {
+          const auto& h = st->handlers[pTip->iItem];
+          auto& i18n = I18n::Get();
+          std::wstring tip = h.name + L"\r\n" +
+                             i18n.Pick(L"适用范围: ", L"適用範圍: ", L"Scope: ", L"対象範囲: ") + h.scope + L"\r\n" +
+                             i18n.Pick(L"路径/命令: ", L"路徑/命令: ", L"Path/Command: ", L"パス/コマンド: ") + h.dllPath;
+          StringCchCopyW(pTip->pszText, pTip->cchTextMax, tip.c_str());
+        }
+        return 0;
+      }
+      if (pnm->code == LVN_ITEMCHANGED) {
+        auto* pnmv = (NMLISTVIEW*)lParam;
+        if (pnmv && ((pnmv->uChanged & LVIF_STATE) && ((pnmv->uNewState ^ pnmv->uOldState) & LVIS_STATEIMAGEMASK))) {
+          UpdateWhitelistToggleAllButton(st);
+        }
+      }
+    }
+    break;
+  }
+  case WM_COMMAND: {
+    int id = LOWORD(wParam);
+    if (id == 902 && st && st->hwndList) { // Quick-check common slow cloud/netdisk extensions
+      int cnt = ListView_GetItemCount(st->hwndList);
+      int matched = 0;
+      for (int i = 0; i < cnt && i < (int)st->handlers.size(); ++i) {
+        if (IsCommonNetdiskHandler(st->handlers[i])) {
+          ListView_SetCheckState(st->hwndList, i, TRUE);
+          ++matched;
+        }
+      }
+      UpdateWhitelistToggleAllButton(st);
+      auto& i18n = I18n::Get();
+      std::wstring msg = (matched > 0)
+          ? (i18n.Pick(L"已自动勾选 ", L"已自動勾選 ", L"Checked ", L"自動チェック: ") +
+             std::to_wstring(matched) +
+             i18n.Pick(L" 项常见网盘扩展，请确认后点击「确定」。",
+                       L" 項常見雲端硬碟擴充，請確認後點擊「確定」。",
+                       L" common cloud/netdisk extension(s). Review and click OK.",
+                       L" 件のクラウド拡張を検出しました。確認して OK を押してください。"))
+          : i18n.Pick(L"未检测到百度云、夸克、阿里云盘等常见网盘右键扩展。",
+                      L"未偵測到百度雲、夸克、阿里雲盤等常見雲端硬碟右鍵擴充。",
+                      L"No common netdisk extensions (Baidu, Quark, Aliyun, etc.) were detected.",
+                      L"Baidu / Quark などの一般的なクラウド拡張は検出されませんでした。");
+      MessageBoxW(hwnd, msg.c_str(), L"NeoMDIE", MB_OK | MB_ICONINFORMATION);
+      return 0;
+    }
+    if (id == 901 && st && st->hwndList) { // Toggle Select All / Deselect All
+      int cnt = ListView_GetItemCount(st->hwndList);
+      bool targetCheck = !AreAllWhitelistItemsChecked(st->hwndList);
+      for (int i = 0; i < cnt; ++i) {
+        ListView_SetCheckState(st->hwndList, i, targetCheck ? TRUE : FALSE);
+      }
+      UpdateWhitelistToggleAllButton(st);
+      return 0;
+    }
+    if (id == IDOK && st && st->hwndList) {
+      st->selectedClsids.clear();
+      int cnt = ListView_GetItemCount(st->hwndList);
+      for (int i = 0; i < cnt && i < (int)st->handlers.size(); ++i) {
+        if (ListView_GetCheckState(st->hwndList, i)) {
+          st->selectedClsids.push_back(st->handlers[i].clsid);
+        }
+      }
+      closeModalSafely(true);
+      return 0;
+    }
+    if (id == IDCANCEL) {
+      closeModalSafely(false);
+      return 0;
+    }
+    break;
+  }
+  case WM_CLOSE:
+    closeModalSafely(false);
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool ShowContextMenuWhitelistDialog(HWND hwndOwner, std::vector<std::wstring>& ioWhitelist) {
+  HINSTANCE hInst = GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc = { sizeof(wc) };
+  if (!GetClassInfoExW(hInst, WHITELIST_DLG_CLASS, &wc)) {
+    wc.lpfnWndProc = WhitelistDlgWndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = WHITELIST_DLG_CLASS;
+    RegisterClassExW(&wc);
+  }
+
+  auto& i18n = I18n::Get();
+  int dlgW = Theme::Get().Scale(640, hwndOwner);
+  int dlgH = Theme::Get().Scale(460, hwndOwner);
+  RECT rcOwner = { 0 };
+  GetWindowRect(hwndOwner ? hwndOwner : GetDesktopWindow(), &rcOwner);
+  int x = rcOwner.left + ((rcOwner.right - rcOwner.left) - dlgW) / 2;
+  int y = rcOwner.top + ((rcOwner.bottom - rcOwner.top) - dlgH) / 2;
+
+  WhitelistDlgState st;
+  st.hwndOwner = hwndOwner;
+  st.handlers = ShellUtils::EnumerateInstalledContextMenuHandlers();
+
+  HWND hwndDlg = CreateWindowExW(
+      WS_EX_DLGMODALFRAME, WHITELIST_DLG_CLASS,
+      i18n.Pick(L"右键菜单扩展黑名单", L"右鍵功能表擴充黑名單", L"Context Menu Extension Blacklist", L"右クリック拡張ブラックリスト"),
+      WS_POPUP | WS_CAPTION | WS_SYSMENU,
+      x, y, dlgW, dlgH, hwndOwner, nullptr, hInst, &st);
+  if (!hwndDlg) return false;
+
+  Theme::Get().ApplyToWindow(hwndDlg);
+  HFONT hFont = Theme::Get().GetUIFont(hwndDlg);
+
+  RECT rcCli;
+  GetClientRect(hwndDlg, &rcCli);
+  int cliW = rcCli.right - rcCli.left;
+  int cliH = rcCli.bottom - rcCli.top;
+  int pad = Theme::Get().Scale(14, hwndDlg);
+  int tipH = Theme::Get().Scale(36, hwndDlg);
+
+  HWND hTip = CreateWindowExW(
+      0, L"STATIC",
+      i18n.Pick(
+          L"勾选需要屏蔽的卡顿扩展（如百度云、夸克网盘等）；未勾选的扩展将默认全部正常加载（不影响系统资源管理器），鼠标悬停可看完整路径。",
+          L"勾選需要封鎖的卡頓擴充（如百度雲、夸克網盤等）；未勾選的擴充預設全部正常載入（不影響系統檔案總管），滑鼠懸停可看完整路徑。",
+          L"Check slow extensions to block (e.g. Baidu, Quark). Unchecked items load normally by default without affecting Explorer. Hover for full path.",
+          L"ブロックしたい重い拡張をチェックしてください。未選択の拡張は既定で読み込まれます（エクスプローラーには影響しません）。"),
+      WS_CHILD | WS_VISIBLE,
+      pad, pad, cliW - pad * 2, tipH,
+      hwndDlg, nullptr, hInst, nullptr);
+  SendMessageW(hTip, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+  int btnH = Theme::Get().Scale(30, hwndDlg);
+  int btnY = cliH - pad - btnH;
+  int listTop = pad + tipH + Theme::Get().Scale(6, hwndDlg);
+  int listH = btnY - listTop - Theme::Get().Scale(12, hwndDlg);
+
+  HWND hList = CreateWindowExW(
+      WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+      pad, listTop, cliW - pad * 2, listH,
+      hwndDlg, (HMENU)900, hInst, nullptr);
+  ListView_SetExtendedListViewStyle(hList, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_INFOTIP | LVS_EX_LABELTIP);
+  SendMessageW(hList, WM_SETFONT, (WPARAM)hFont, TRUE);
+  Theme::Get().ApplyToWindow(hList);
+  HWND hLvTip = ListView_GetToolTips(hList);
+  if (hLvTip) {
+    SendMessageW(hLvTip, WM_SETFONT, (WPARAM)hFont, TRUE);
+    SendMessageW(hLvTip, TTM_SETMAXTIPWIDTH, 0, Theme::Get().Scale(620, hwndDlg));
+    SendMessageW(hLvTip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
+  }
+  bool isDark = Theme::Get().IsDarkMode();
+  COLORREF bgClr = isDark ? Theme::Get().ClrSurface() : RGB(255, 255, 255);
+  ListView_SetBkColor(hList, bgClr);
+  ListView_SetTextBkColor(hList, bgClr);
+  ListView_SetTextColor(hList, Theme::Get().ClrTextPrimary());
+  st.hwndList = hList;
+
+  LVCOLUMNW col = { 0 };
+  col.mask = LVCF_TEXT | LVCF_WIDTH;
+  col.cx = Theme::Get().Scale(180, hwndDlg);
+  col.pszText = (LPWSTR)i18n.Pick(L"扩展名称", L"擴充名稱", L"Extension Name", L"拡張名");
+  ListView_InsertColumn(hList, 0, &col);
+  col.cx = Theme::Get().Scale(110, hwndDlg);
+  col.pszText = (LPWSTR)i18n.Pick(L"适用范围", L"適用範圍", L"Scope", L"対象範囲");
+  ListView_InsertColumn(hList, 1, &col);
+  col.cx = Theme::Get().Scale(300, hwndDlg);
+  col.pszText = (LPWSTR)i18n.Pick(L"模块路径 / 命令", L"模組路徑 / 命令", L"Module Path / Command", L"モジュール パス / コマンド");
+  ListView_InsertColumn(hList, 2, &col);
+
+  for (size_t i = 0; i < st.handlers.size(); ++i) {
+    const auto& h = st.handlers[i];
+    LVITEMW lvi = { 0 };
+    lvi.mask = LVIF_TEXT;
+    lvi.iItem = (int)i;
+    lvi.pszText = (LPWSTR)h.name.c_str();
+    int row = ListView_InsertItem(hList, &lvi);
+    ListView_SetItemText(hList, row, 1, (LPWSTR)h.scope.c_str());
+    ListView_SetItemText(hList, row, 2, (LPWSTR)h.dllPath.c_str());
+    bool isChecked = false;
+    for (const auto& saved : ioWhitelist) {
+      if (_wcsicmp(saved.c_str(), h.clsid.c_str()) == 0) {
+        isChecked = true;
+        break;
+      }
+    }
+    ListView_SetCheckState(hList, row, isChecked ? TRUE : FALSE);
+  }
+
+  int btnW = Theme::Get().Scale(86, hwndDlg);
+  int toggleW = Theme::Get().Scale(82, hwndDlg);
+  int netdiskBtnW = Theme::Get().Scale(136, hwndDlg);
+  HWND hBtnClear = CreateWindowExW(
+      0, L"BUTTON", i18n.Pick(L"全选", L"全選", L"Select All", L"すべて選択"),
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+      pad, btnY, toggleW, btnH,
+      hwndDlg, (HMENU)901, hInst, nullptr);
+  HWND hBtnNetdisk = CreateWindowExW(
+      0, L"BUTTON", i18n.Pick(L"一键勾选常见网盘", L"一鍵勾選常見雲端", L"Block Common Cloud", L"クラウドを一括選択"),
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+      pad + toggleW + Theme::Get().Scale(8, hwndDlg), btnY, netdiskBtnW, btnH,
+      hwndDlg, (HMENU)902, hInst, nullptr);
+  SendMessageW(hBtnNetdisk, WM_SETFONT, (WPARAM)hFont, TRUE);
+  Theme::Get().ApplyToWindow(hBtnNetdisk);
+  st.hwndToggleAllBtn = hBtnClear;
+  UpdateWhitelistToggleAllButton(&st);
+  HWND hBtnCancel = CreateWindowExW(
+      0, L"BUTTON", i18n.Pick(L"取消", L"取消", L"Cancel", L"キャンセル"),
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+      cliW - pad - btnW, btnY, btnW, btnH,
+      hwndDlg, (HMENU)IDCANCEL, hInst, nullptr);
+  HWND hBtnOk = CreateWindowExW(
+      0, L"BUTTON", i18n.Pick(L"确定", L"確定", L"OK", L"OK"),
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+      cliW - pad - btnW * 2 - Theme::Get().Scale(8, hwndDlg), btnY, btnW, btnH,
+      hwndDlg, (HMENU)IDOK, hInst, nullptr);
+  SendMessageW(hBtnClear, WM_SETFONT, (WPARAM)hFont, TRUE);
+  SendMessageW(hBtnOk, WM_SETFONT, (WPARAM)hFont, TRUE);
+  SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
+  Theme::Get().ApplyToWindow(hBtnClear);
+  Theme::Get().ApplyToWindow(hBtnOk);
+  Theme::Get().ApplyToWindow(hBtnCancel);
+
+  if (hwndOwner) EnableWindow(hwndOwner, FALSE);
+  ShowWindow(hwndDlg, SW_SHOW);
+  UpdateWindow(hwndDlg);
+
+  MSG msg;
+  while (!st.done && IsWindow(hwndDlg)) {
+    BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+    if (gm <= 0) {
+      if (gm == 0) PostQuitMessage((int)msg.wParam);
+      break;
+    }
+    if (!IsDialogMessageW(hwndDlg, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+
+  if (hwndOwner) {
+    EnableWindow(hwndOwner, TRUE);
+    SetForegroundWindow(hwndOwner);
+  }
+
+  if (st.accepted) {
+    ioWhitelist = std::move(st.selectedClsids);
+    return true;
+  }
+  return false;
+}
+
 void SettingsDialog::CreateControls(HWND hwnd) {
   HINSTANCE hInst = GetModuleHandleW(nullptr);
   HFONT hFont = Theme::Get().GetUIFont(hwnd);
@@ -1041,6 +1409,21 @@ void SettingsDialog::CreateControls(HWND hwnd) {
 
   s_hChkItemCheckBoxes = createChk(5, i18n.Pick(L"使用项目复选框选择项目 (Item check boxes)", L"使用項目核取方塊選取項目 (Item check boxes)", L"Use check boxes to select items", L"チェック ボックスを使用して項目を選択する"),
                                    y4, 347, cfg.showItemCheckBoxes);
+  y4 += lineH + spacing;
+
+  s_hChkLightweightMenu = createChk(5, i18n.Pick(L"启用右键扩展黑名单屏蔽（防百度云/夸克等卡顿，其余扩展默认全加载）", L"啟用右鍵擴充黑名單封鎖（防百度雲/誇克等卡頓，其餘擴充預設全載入）", L"Enable context menu blacklist (skip slow extensions like Baidu/Quark; load all others)", L"右クリック拡張ブラックリストを有効にする（重い拡張のみ除外）"),
+                                    y4, 348, cfg.lightweightContextMenu);
+  y4 += lineH + spacing;
+
+  s_tempContextMenuBlacklist = cfg.contextMenuBlacklist;
+  std::wstring wlBtnTxt = FormatWhitelistButtonText(s_tempContextMenuBlacklist.size());
+  s_hBtnWhitelist = CreateWindowExW(
+      0, L"BUTTON", wlBtnTxt.c_str(),
+      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+      marginX + Theme::Get().Scale(18, hwnd), y4, Theme::Get().Scale(330, hwnd), Theme::Get().Scale(30, hwnd),
+      hwnd, (HMENU)349, hInst, nullptr);
+  SendMessageW(s_hBtnWhitelist, WM_SETFONT, (WPARAM)hFont, TRUE);
+  addCtrl(5, s_hBtnWhitelist);
 
   // ----------------------------------------------------
   // Page 6: 搜索与过滤 (Search & Filter)
@@ -1455,6 +1838,9 @@ void SettingsDialog::SaveSettings(HWND hwnd) {
   cfg.calcFolderSize = (SendMessageW(s_hChkCalcSize, BM_GETCHECK, 0, 0) == BST_CHECKED);
   cfg.showGridLines = (SendMessageW(s_hChkGridLines, BM_GETCHECK, 0, 0) == BST_CHECKED);
   cfg.showItemCheckBoxes = (SendMessageW(s_hChkItemCheckBoxes, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.lightweightContextMenu = (SendMessageW(s_hChkLightweightMenu, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.contextMenuBlacklist = s_tempContextMenuBlacklist;
+  ShellUtils::InvalidateContextMenuHandlerCache();
 
   // Page 6: Search & Filter
   cfg.searchSubfoldersDefault = (SendMessageW(s_hChkSearchSubfolders, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1710,6 +2096,15 @@ LRESULT CALLBACK SettingsDialog::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
       SaveActionCombosForCurrentTarget();
       s_curActionTarget = (int)SendMessageW(s_hActionTargetCombo, CB_GETCURSEL, 0, 0);
       UpdateActionCombosForCurrentTarget();
+      return 0;
+    }
+
+    if (id == 349) { // Scan & select context menu blacklist
+      if (ShowContextMenuWhitelistDialog(hwnd, s_tempContextMenuBlacklist)) {
+        std::wstring txt = FormatWhitelistButtonText(s_tempContextMenuBlacklist.size());
+        SetWindowTextW(s_hBtnWhitelist, txt.c_str());
+        InvalidateRect(s_hBtnWhitelist, nullptr, TRUE);
+      }
       return 0;
     }
 

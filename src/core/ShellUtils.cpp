@@ -1916,6 +1916,8 @@ bool ShowItemProperties(HWND hwnd, const std::wstring& path) {
 
 static IContextMenu2* g_pContextMenu2 = nullptr;
 static IContextMenu3* g_pContextMenu3 = nullptr;
+static std::vector<IContextMenu2*> g_extraCtxMenus2;
+static std::vector<IContextMenu3*> g_extraCtxMenus3;
 
 static LRESULT CALLBACK ContextMenuSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     switch (msg) {
@@ -1936,6 +1938,18 @@ static LRESULT CALLBACK ContextMenuSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                 return 0;
             }
         }
+        for (size_t i = 0; i < g_extraCtxMenus3.size(); ++i) {
+            if (g_extraCtxMenus3[i]) {
+                LRESULT lres = 0;
+                if (SUCCEEDED(g_extraCtxMenus3[i]->HandleMenuMsg2(msg, wParam, lParam, &lres))) {
+                    return lres;
+                }
+            } else if (i < g_extraCtxMenus2.size() && g_extraCtxMenus2[i]) {
+                if (SUCCEEDED(g_extraCtxMenus2[i]->HandleMenuMsg(msg, wParam, lParam))) {
+                    return 0;
+                }
+            }
+        }
         break;
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -1947,6 +1961,413 @@ static HRESULT SafeQueryContextMenu(IContextMenu* pContextMenu, HMENU hMenu, UIN
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return E_FAIL;
     }
+}
+
+static HRESULT SafeInitShellExt(IShellExtInit* pInit, IDataObject* pDataObj) {
+    __try {
+        return pInit->Initialize(nullptr, pDataObj, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return E_FAIL;
+    }
+}
+
+static HRESULT SafeInvokeContextCommand(IContextMenu* pCtx, CMINVOKECOMMANDINFOEX* pcmi) {
+    __try {
+        return pCtx->InvokeCommand((LPCMINVOKECOMMANDINFO)pcmi);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return E_FAIL;
+    }
+}
+
+static std::wstring ReadRegDefaultString(HKEY hRoot, const std::wstring& subKey) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(hRoot, subKey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) return L"";
+    wchar_t buf[1024] = { 0 };
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    std::wstring result;
+    if (RegQueryValueExW(hKey, nullptr, nullptr, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        if (type == REG_EXPAND_SZ) {
+            wchar_t expBuf[1024] = { 0 };
+            if (ExpandEnvironmentStringsW(buf, expBuf, 1024) > 0) result = expBuf;
+            else result = buf;
+        } else {
+            result = buf;
+        }
+    }
+    RegCloseKey(hKey);
+    return result;
+}
+
+static bool IsBuiltInWindowsHandlerDll(const std::wstring& dllPath) {
+    if (dllPath.empty()) return true;
+    std::wstring low = dllPath;
+    for (auto& ch : low) ch = (wchar_t)towlower(ch);
+    static const wchar_t* kSystemDlls[] = {
+        L"shell32.dll", L"windows.storage.dll", L"shdocvw.dll", L"browseui.dll",
+        L"ntshrui.dll", L"fvecpl.dll", L"cryptext.dll", L"syncui.dll",
+        L"ieframe.dll", L"dsuiext.dll", L"zipfldr.dll", L"sendmail.dll",
+        L"efsadu.dll", L"acppage.dll", L"themecpl.dll", L"twext.dll",
+        L"photometadatahandler.dll", L"shimgvw.dll", L"ole32.dll", L"wpdshext.dll",
+        L"workfoldersshell.dll", L"cscui.dll", L"fdproxy.dll", L"wmp.dll",
+        L"wmpshell.dll", L"thumbcache.dll", L"twinui.dll", L"twinui.pcshell.dll"
+    };
+    for (const wchar_t* s : kSystemDlls) {
+        if (low.find(s) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+static std::wstring ResolveShellDisplayString(const std::wstring& raw) {
+    if (raw.empty()) return L"";
+    if (raw.front() == L'@') {
+        wchar_t outBuf[512] = { 0 };
+        if (SUCCEEDED(SHLoadIndirectString(raw.c_str(), outBuf, 512, nullptr)) && outBuf[0] != L'\0') {
+            return outBuf;
+        }
+    }
+    return raw;
+}
+
+static std::wstring ReadRegNamedString(HKEY hRoot, const std::wstring& subKey, const wchar_t* valueName) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(hRoot, subKey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) return L"";
+    wchar_t buf[1024] = { 0 };
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    std::wstring result;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        if (type == REG_EXPAND_SZ) {
+            wchar_t expBuf[1024] = { 0 };
+            if (ExpandEnvironmentStringsW(buf, expBuf, 1024) > 0) result = expBuf;
+            else result = buf;
+        } else {
+            result = buf;
+        }
+    }
+    RegCloseKey(hKey);
+    return result;
+}
+
+static bool IsBuiltInStaticShellVerb(const std::wstring& verbKey) {
+    std::wstring low = verbKey;
+    for (auto& ch : low) ch = (wchar_t)towlower(ch);
+    static const wchar_t* kBuiltInVerbs[] = {
+        L"open", L"opennewprocess", L"opennewtab", L"opennewwindow", L"explore",
+        L"find", L"print", L"printto", L"runas", L"runasuser", L"edit", L"cmd",
+        L"powershell", L"pintohome", L"includeinlibrary", L"setdesktopwallpaper",
+        L"updateencryptionsettings", L"updateencryptionsettingswork", L"properties",
+        L"delete", L"rename", L"copy", L"cut", L"paste", L"mount", L"eject",
+        L"format", L"manage", L"preview", L"play", L"addtoplaylist", L"enqueue"
+    };
+    for (const wchar_t* s : kBuiltInVerbs) {
+        if (low == s) return true;
+    }
+    if (low.rfind(L"windows.", 0) == 0) return true;
+    return false;
+}
+
+static bool ExecuteStaticShellVerb(HWND hwnd, const std::wstring& verbKey, const std::wstring& targetPath, bool isDir) {
+    std::vector<std::wstring> searchRoots;
+    if (isDir) {
+        searchRoots = { L"Directory\\shell\\" + verbKey, L"Folder\\shell\\" + verbKey, L"AllFilesystemObjects\\shell\\" + verbKey };
+    } else {
+        searchRoots = { L"*\\shell\\" + verbKey, L"AllFilesystemObjects\\shell\\" + verbKey };
+    }
+
+    std::wstring cmdTemplate;
+    for (const auto& root : searchRoots) {
+        cmdTemplate = ReadRegDefaultString(HKEY_CLASSES_ROOT, root + L"\\command");
+        if (!cmdTemplate.empty()) break;
+    }
+    if (cmdTemplate.empty()) return false;
+
+    // Expand %1, %L, %V, %W, %* placeholders with targetPath
+    std::wstring expanded;
+    expanded.reserve(cmdTemplate.size() + targetPath.size() + 16);
+    bool replaced = false;
+    for (size_t i = 0; i < cmdTemplate.size(); ++i) {
+        if (cmdTemplate[i] == L'%' && i + 1 < cmdTemplate.size()) {
+            wchar_t nxt = cmdTemplate[i + 1];
+            if (nxt == L'1' || nxt == L'L' || nxt == L'l' || nxt == L'V' || nxt == L'v' || nxt == L'*') {
+                expanded += targetPath;
+                replaced = true;
+                ++i;
+                continue;
+            }
+            if (nxt == L'W' || nxt == L'w') {
+                std::wstring dir = targetPath;
+                if (!isDir) {
+                    wchar_t dirBuf[MAX_PATH] = { 0 };
+                    StringCchCopyW(dirBuf, MAX_PATH, targetPath.c_str());
+                    PathRemoveFileSpecW(dirBuf);
+                    dir = dirBuf;
+                }
+                expanded += dir;
+                replaced = true;
+                ++i;
+                continue;
+            }
+        }
+        expanded.push_back(cmdTemplate[i]);
+    }
+    if (!replaced) {
+        expanded += L" \"" + targetPath + L"\"";
+    }
+
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = { 0 };
+    std::vector<wchar_t> cmdBuf(expanded.begin(), expanded.end());
+    cmdBuf.push_back(L'\0');
+    std::wstring workDir = isDir ? targetPath : L"";
+    if (!isDir) {
+        wchar_t dirBuf[MAX_PATH] = { 0 };
+        StringCchCopyW(dirBuf, MAX_PATH, targetPath.c_str());
+        PathRemoveFileSpecW(dirBuf);
+        workDir = dirBuf;
+    }
+    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                       workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+    return false;
+}
+
+static HBITMAP GetStaticShellVerbBitmap(const std::wstring& matchedRoot) {
+    static std::unordered_map<std::wstring, HBITMAP> s_cache;
+    auto it = s_cache.find(matchedRoot);
+    if (it != s_cache.end()) return it->second;
+
+    std::wstring iconSpec = ReadRegNamedString(HKEY_CLASSES_ROOT, matchedRoot, L"Icon");
+    bool hasShield = false;
+    {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, matchedRoot.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            if (RegQueryValueExW(hKey, L"HasLUAShield", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                hasShield = true;
+            }
+            RegCloseKey(hKey);
+        }
+    }
+
+    int iconSz = GetSystemMetrics(SM_CXSMICON);
+    if (iconSz < 16) iconSz = 16;
+    HBITMAP hbm = nullptr;
+
+    if (iconSpec.empty() && hasShield) {
+        SHSTOCKICONINFO sii = { sizeof(sii) };
+        if (SUCCEEDED(SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon) {
+            hbm = IconToBitmap(sii.hIcon, iconSz);
+            DestroyIcon(sii.hIcon);
+        }
+        s_cache[matchedRoot] = hbm;
+        return hbm;
+    }
+
+    if (iconSpec.empty()) {
+        std::wstring cmd = ReadRegDefaultString(HKEY_CLASSES_ROOT, matchedRoot + L"\\command");
+        if (!cmd.empty()) {
+            // Extract executable path from command line
+            size_t start = 0;
+            while (start < cmd.size() && (cmd[start] == L' ' || cmd[start] == L'\t')) ++start;
+            if (start < cmd.size() && cmd[start] == L'"') {
+                size_t endQ = cmd.find(L'"', start + 1);
+                if (endQ != std::wstring::npos) {
+                    iconSpec = cmd.substr(start + 1, endQ - start - 1);
+                }
+            } else {
+                size_t endSp = cmd.find(L' ', start);
+                iconSpec = (endSp != std::wstring::npos) ? cmd.substr(start, endSp - start) : cmd.substr(start);
+            }
+        }
+    }
+
+    if (!iconSpec.empty()) {
+        wchar_t pathBuf[MAX_PATH * 2] = { 0 };
+        StringCchCopyW(pathBuf, MAX_PATH * 2, iconSpec.c_str());
+        int iconIdx = PathParseIconLocationW(pathBuf);
+        PathUnquoteSpacesW(pathBuf);
+
+        HICON hIcon = nullptr;
+        if (FAILED(SHDefExtractIconW(pathBuf, iconIdx, 0, nullptr, &hIcon, MAKELONG(iconSz, iconSz))) || !hIcon) {
+            HICON hSmall = nullptr;
+            if (ExtractIconExW(pathBuf, iconIdx, nullptr, &hSmall, 1) > 0 && hSmall) {
+                hIcon = hSmall;
+            } else {
+                SHFILEINFOW sfi = { 0 };
+                if (SHGetFileInfoW(pathBuf, 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON) && sfi.hIcon) {
+                    hIcon = sfi.hIcon;
+                }
+            }
+        }
+        if (hIcon) {
+            hbm = IconToBitmap(hIcon, iconSz);
+            DestroyIcon(hIcon);
+        }
+    }
+
+    s_cache[matchedRoot] = hbm;
+    return hbm;
+}
+
+static std::mutex s_ctxHandlerCacheMutex;
+static bool s_ctxHandlerCacheLoaded = false;
+static std::vector<ShellContextMenuHandlerInfo> s_ctxHandlerCache;
+
+void InvalidateContextMenuHandlerCache() {
+    std::lock_guard<std::mutex> lock(s_ctxHandlerCacheMutex);
+    s_ctxHandlerCacheLoaded = false;
+    s_ctxHandlerCache.clear();
+}
+
+static std::vector<ShellContextMenuHandlerInfo> GetCachedContextMenuHandlers() {
+    std::lock_guard<std::mutex> lock(s_ctxHandlerCacheMutex);
+    if (!s_ctxHandlerCacheLoaded) {
+        s_ctxHandlerCache = EnumerateInstalledContextMenuHandlers();
+        s_ctxHandlerCacheLoaded = true;
+    }
+    return s_ctxHandlerCache;
+}
+
+std::vector<ShellContextMenuHandlerInfo> EnumerateInstalledContextMenuHandlers() {
+    auto& i18n = I18n::Get();
+    struct Acc {
+        std::wstring clsid;
+        std::wstring name;
+        std::wstring dllPath;
+        bool forFiles = false;
+        bool forFolders = false;
+    };
+    std::unordered_map<std::wstring, Acc> found;
+
+    struct RootDef { std::wstring key; bool files; bool folders; };
+    std::vector<RootDef> comRoots = {
+        { L"*\\shellex\\ContextMenuHandlers", true, false },
+        { L"Directory\\shellex\\ContextMenuHandlers", false, true },
+        { L"Folder\\shellex\\ContextMenuHandlers", false, true },
+        { L"AllFilesystemObjects\\shellex\\ContextMenuHandlers", true, true }
+    };
+
+    // Also include archive extension ProgID handlers (e.g. WinRAR/Bandizip/7-Zip extract handlers)
+    static const wchar_t* kArchiveExts[] = { L".zip", L".rar", L".7z" };
+    for (const wchar_t* ext : kArchiveExts) {
+        std::wstring progId = ReadRegDefaultString(HKEY_CLASSES_ROOT, ext);
+        if (!progId.empty()) {
+            comRoots.push_back({ progId + L"\\shellex\\ContextMenuHandlers", true, false });
+        }
+        comRoots.push_back({ std::wstring(ext) + L"\\shellex\\ContextMenuHandlers", true, false });
+    }
+
+    // 1. Scan COM shellex\ContextMenuHandlers
+    for (const auto& r : comRoots) {
+        HKEY hRoot = nullptr;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, r.key.c_str(), 0, KEY_READ, &hRoot) != ERROR_SUCCESS) continue;
+        DWORD idx = 0;
+        wchar_t subName[256] = { 0 };
+        DWORD nameLen = 256;
+        while (RegEnumKeyExW(hRoot, idx++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            std::wstring keyName(subName, nameLen);
+            nameLen = 256;
+
+            std::wstring val = ReadRegDefaultString(hRoot, keyName);
+            std::wstring clsidStr = (val.size() >= 38 && val.front() == L'{') ? val : keyName;
+            if (clsidStr.size() < 38 || clsidStr.front() != L'{' || clsidStr.back() != L'}') continue;
+
+            CLSID dummy = { 0 };
+            if (FAILED(CLSIDFromString(clsidStr.c_str(), &dummy))) continue;
+
+            std::wstring clsidUpper = clsidStr;
+            for (auto& ch : clsidUpper) ch = (wchar_t)towupper(ch);
+
+            std::wstring dllPath = ReadRegDefaultString(HKEY_CLASSES_ROOT, L"CLSID\\" + clsidUpper + L"\\InprocServer32");
+            if (IsBuiltInWindowsHandlerDll(dllPath)) continue;
+
+            auto& acc = found[clsidUpper];
+            if (acc.clsid.empty()) {
+                acc.clsid = clsidUpper;
+                acc.dllPath = dllPath;
+                if (keyName.front() == L'{') {
+                    std::wstring desc = ReadRegDefaultString(HKEY_CLASSES_ROOT, L"CLSID\\" + clsidUpper);
+                    acc.name = !desc.empty() ? desc : PathFindFileNameW(dllPath.c_str());
+                } else {
+                    acc.name = keyName;
+                }
+            }
+            if (r.files) acc.forFiles = true;
+            if (r.folders) acc.forFolders = true;
+        }
+        RegCloseKey(hRoot);
+    }
+
+    // 2. Scan static shell\* verb entries (e.g. VS Code, Git Bash, Notepad++, Everything, etc.)
+    std::vector<RootDef> shellRoots = {
+        { L"*\\shell", true, false },
+        { L"Directory\\shell", false, true },
+        { L"Folder\\shell", false, true },
+        { L"AllFilesystemObjects\\shell", true, true }
+    };
+    for (const auto& r : shellRoots) {
+        HKEY hRoot = nullptr;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, r.key.c_str(), 0, KEY_READ, &hRoot) != ERROR_SUCCESS) continue;
+        DWORD idx = 0;
+        wchar_t subName[256] = { 0 };
+        DWORD nameLen = 256;
+        while (RegEnumKeyExW(hRoot, idx++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            std::wstring verbKey(subName, nameLen);
+            nameLen = 256;
+            if (IsBuiltInStaticShellVerb(verbKey)) continue;
+
+            std::wstring fullVerbSub = r.key + L"\\" + verbKey;
+            std::wstring cmdStr = ReadRegDefaultString(HKEY_CLASSES_ROOT, fullVerbSub + L"\\command");
+            if (cmdStr.empty()) continue;
+
+            std::wstring verbUpper = verbKey;
+            for (auto& ch : verbUpper) ch = (wchar_t)towupper(ch);
+            std::wstring idKey = L"SHELL:" + verbUpper;
+
+            auto& acc = found[idKey];
+            if (acc.clsid.empty()) {
+                acc.clsid = L"SHELL:" + verbKey; // preserve original key casing for lookup
+                std::wstring mui = ResolveShellDisplayString(ReadRegNamedString(HKEY_CLASSES_ROOT, fullVerbSub, L"MUIVerb"));
+                std::wstring defVal = ResolveShellDisplayString(ReadRegDefaultString(HKEY_CLASSES_ROOT, fullVerbSub));
+                std::wstring disp = !mui.empty() ? mui : (!defVal.empty() ? defVal : verbKey);
+                // Strip '&' accelerator markers for clean list display
+                disp.erase(std::remove(disp.begin(), disp.end(), L'&'), disp.end());
+                acc.name = disp;
+                acc.dllPath = cmdStr;
+            }
+            if (r.files) acc.forFiles = true;
+            if (r.folders) acc.forFolders = true;
+        }
+        RegCloseKey(hRoot);
+    }
+
+    std::vector<ShellContextMenuHandlerInfo> out;
+    out.reserve(found.size());
+    for (auto& kv : found) {
+        ShellContextMenuHandlerInfo info;
+        info.clsid = kv.second.clsid;
+        info.name = kv.second.name;
+        info.dllPath = kv.second.dllPath;
+        info.forFiles = kv.second.forFiles;
+        info.forFolders = kv.second.forFolders;
+        if (kv.second.forFiles && kv.second.forFolders) {
+            info.scope = i18n.Pick(L"文件 / 文件夹", L"檔案 / 資料夾", L"Files / Folders", L"ファイル / フォルダー");
+        } else if (kv.second.forFiles) {
+            info.scope = i18n.Pick(L"文件", L"檔案", L"Files", L"ファイル");
+        } else {
+            info.scope = i18n.Pick(L"文件夹", L"資料夾", L"Folders", L"フォルダー");
+        }
+        out.push_back(std::move(info));
+    }
+    std::sort(out.begin(), out.end(), [](const ShellContextMenuHandlerInfo& a, const ShellContextMenuHandlerInfo& b) {
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    return out;
 }
 
 bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT ptScreen, std::function<void(int neoCmd, const std::wstring& path)> onCustomCommand) {
@@ -1963,42 +2384,454 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
         }
     }
 
-    if (isNetwork) {
+    bool isVirtualFirst = IsVirtualShellPath(firstPath);
+    bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool useLightweight = (isNetwork || Config::Get().lightweightContextMenu) && !shiftHeld;
+
+    auto appendFolderIconSubmenu = [&](HMENU hParentMenu) {
+        if (!isVirtualFirst && FolderIconCustomizer::CanCustomizeFolder(firstPath)) {
+            auto& i18n = I18n::Get();
+            HMENU hIconSub = CreatePopupMenu();
+            const auto& qColors = FolderIconCustomizer::GetQuickColors();
+            static std::vector<HBITMAP> s_quickColorBmps;
+            if (s_quickColorBmps.empty()) {
+                int iconSz = GetSystemMetrics(SM_CXSMICON);
+                if (iconSz < 16) iconSz = 16;
+                for (const auto& qc : qColors) {
+                    s_quickColorBmps.push_back(FolderIconCustomizer::CreateColorFolderMenuBitmap(qc.color, iconSz));
+                }
+            }
+            for (size_t ci = 0; ci < qColors.size() && ci < 8; ++ci) {
+                const auto& qc = qColors[ci];
+                UINT cmdId = CMD_FOLDER_ICON_COLOR_BASE + (UINT)ci;
+                AppendMenuW(hIconSub, MF_STRING, cmdId, i18n.Pick(qc.nameZh, qc.nameTw, qc.nameEn, qc.nameJa));
+                if (ci < s_quickColorBmps.size() && s_quickColorBmps[ci]) {
+                    MENUITEMINFOW mii = { sizeof(mii) };
+                    mii.fMask = MIIM_BITMAP;
+                    mii.hbmpItem = s_quickColorBmps[ci];
+                    SetMenuItemInfoW(hIconSub, cmdId, FALSE, &mii);
+                }
+            }
+            AppendMenuW(hIconSub, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(hIconSub, MF_STRING, CMD_FOLDER_ICON_DIALOG, i18n.Pick(L"自定义图标样式(&C)...", L"自訂圖示樣式(&C)...", L"Customize Icon Style(&C)...", L"アイコン スタイルをカスタマイズ(&C)..."));
+            AppendMenuW(hIconSub, MF_STRING, CMD_FOLDER_ICON_RESTORE, i18n.Pick(L"恢复默认图标(&R)", L"還原預設圖示(&R)", L"Restore Default Icon(&R)", L"既定のアイコンに戻す(&R)"));
+            AppendMenuW(hParentMenu, MF_POPUP, (UINT_PTR)hIconSub, i18n.Pick(L"定制文件夹图标(&I)", L"自訂資料夾圖示(&I)", L"Customize Folder Icon(&I)", L"フォルダー アイコン(&I)"));
+        }
+    };
+
+    if (useLightweight) {
         HMENU hMenu = CreatePopupMenu();
-        bool isDir = PathIsDirectoryW(firstPath.c_str()) != FALSE;
+        bool isDir = false;
+        if (isVirtualFirst) {
+            IShellItem* psiCheck = CreateShellItemFromPathOrPidl(firstPath);
+            if (psiCheck) {
+                SFGAOF attrs = 0;
+                psiCheck->GetAttributes(SFGAO_FOLDER | SFGAO_STORAGE, &attrs);
+                isDir = (attrs & (SFGAO_FOLDER | SFGAO_STORAGE)) != 0;
+                psiCheck->Release();
+            }
+        } else {
+            isDir = PathIsDirectoryW(firstPath.c_str()) != FALSE;
+        }
         auto& i18n = I18n::Get();
 
-        if (isDir) {
+        if (!isDir) {
+            AppendMenuW(hMenu, MF_STRING, 50007, i18n.Pick(L"打开(&O)", L"開啟(&O)", L"Open(&O)", L"開く(&O)"));
+            SetMenuDefaultItem(hMenu, 50007, FALSE);
+            if (!isVirtualFirst) {
+                AppendMenuW(hMenu, MF_STRING, 50008, i18n.Pick(L"打开方式(&H)...", L"開啟檔案(&H)...", L"Open with(&H)...", L"プログラムから開く(&H)..."));
+            }
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        } else {
             AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_NEW_TAB, i18n.Pick(L"在新标签页中打开(&T)", L"在新分頁中開啟(&T)", L"Open in New Tab(&T)", L"新しいタブで開く(&T)"));
             AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_BG_TAB, i18n.Pick(L"在后台新标签页中打开(&B)", L"在背景新分頁中開啟(&B)", L"Open in Background Tab(&B)", L"バックグラウンド タブで開く(&B)"));
             AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_SPLIT, i18n.Pick(L"在新栏中打开(&S)", L"在新窗格中開啟(&S)", L"Open in New Pane(&S)", L"新しいペインで開く(&S)"));
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_PIN_QUICKACCESS, i18n.Pick(L"固定到快速访问(&P)", L"釘選至快速存取(&P)", L"Pin to Quick Access(&P)", L"クイック アクセスにピン留め(&P)"));
+            if (!isVirtualFirst) {
+                AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_PIN_QUICKACCESS, i18n.Pick(L"固定到快速访问(&P)", L"釘選至快速存取(&P)", L"Pin to Quick Access(&P)", L"クイック アクセスにピン留め(&P)"));
+                appendFolderIconSubmenu(hMenu);
+            }
         }
         AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_EXPLORER, i18n.Pick(L"在资源管理器中打开(&E)", L"在檔案總管中開啟(&E)", L"Open in File Explorer(&E)", L"エクスプローラーで開く(&E)"));
-        AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_COPY_PATH, i18n.Pick(L"复制完整路径(&A)", L"複製完整路徑(&A)", L"Copy Full Path(&A)", L"フルパスをコピー(&A)"));
-        AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_ADD_LINKS, i18n.Pick(L"添加到链接栏(&L)", L"加入連結列(&L)", L"Add to Links Bar(&L)", L"リンク バーに追加(&L)"));
-        AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_TERMINAL, i18n.Pick(L"打开命令CMD(&C)", L"開啟命令提示字元 CMD(&C)", L"Open CMD(&C)", L"コマンド プロンプトを開く(&C)"));
+        if (!isVirtualFirst) {
+            AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_COPY_PATH, i18n.Pick(L"复制完整路径(&A)", L"複製完整路徑(&A)", L"Copy Full Path(&A)", L"フルパスをコピー(&A)"));
+            AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_ADD_LINKS, i18n.Pick(L"添加到链接栏(&L)", L"加入連結列(&L)", L"Add to Links Bar(&L)", L"リンク バーに追加(&L)"));
+            AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_TERMINAL, i18n.Pick(L"打开命令CMD(&C)", L"開啟命令提示字元 CMD(&C)", L"Open CMD(&C)", L"コマンド プロンプトを開く(&C)"));
+        }
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, 50001, i18n.Pick(L"剪切(&T)\tCtrl+X", L"剪下(&T)\tCtrl+X", L"Cut(&T)\tCtrl+X", L"切り取り(&T)\tCtrl+X"));
         AppendMenuW(hMenu, MF_STRING, 50002, i18n.Pick(L"复制(&C)\tCtrl+C", L"複製(&C)\tCtrl+C", L"Copy(&C)\tCtrl+C", L"コピー(&C)\tCtrl+C"));
+        if (isDir && !isVirtualFirst && CanPasteFromClipboard()) {
+            AppendMenuW(hMenu, MF_STRING, 50009, i18n.Pick(L"粘贴到此处(&V)\tCtrl+V", L"貼上至此處(&V)\tCtrl+V", L"Paste into Folder(&V)\tCtrl+V", L"ここへ貼り付け(&V)\tCtrl+V"));
+        }
         AppendMenuW(hMenu, MF_STRING, 50003, i18n.Pick(L"删除(&D)\tDel", L"刪除(&D)\tDel", L"Delete(&D)\tDel", L"削除(&D)\tDel"));
         AppendMenuW(hMenu, MF_STRING, 50004, i18n.Pick(L"重命名(&M)\tF2", L"重新命名(&M)\tF2", L"Rename(&M)\tF2", L"名前の変更(&M)\tF2"));
+
+        // Lightweight "Create Shortcut" & "Send to" submenu (zero third-party COM extension scan)
+        std::vector<std::wstring> sendToPaths;
+        std::vector<HBITMAP> sendToBmps;
+        if (!isVirtualFirst) {
+            AppendMenuW(hMenu, MF_STRING, 50010, i18n.Pick(L"创建快捷方式(&K)", L"建立捷徑(&K)", L"Create shortcut(&K)", L"ショートカットの作成(&K)"));
+
+            wchar_t sendToDirBuf[MAX_PATH] = { 0 };
+            if (SUCCEEDED(SHGetFolderPathW(hwnd, CSIDL_SENDTO, nullptr, 0, sendToDirBuf)) && sendToDirBuf[0] != L'\0') {
+                std::wstring sendToDir(sendToDirBuf);
+                WIN32_FIND_DATAW fd = { 0 };
+                HANDLE hFind = FindFirstFileW((sendToDir + L"\\*").c_str(), &fd);
+                if (hFind != INVALID_HANDLE_VALUE) {
+                    int iconSz = GetSystemMetrics(SM_CXSMICON);
+                    if (iconSz < 16) iconSz = 16;
+                    HMENU hSendSub = CreatePopupMenu();
+                    do {
+                        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                        if (_wcsicmp(fd.cFileName, L"desktop.ini") == 0) continue;
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
+                        if (sendToPaths.size() >= 30) break;
+
+                        std::wstring fullItem = sendToDir + L"\\" + fd.cFileName;
+                        SHFILEINFOW sfi = { 0 };
+                        std::wstring dispName = fd.cFileName;
+                        HBITMAP hBmp = nullptr;
+                        if (SHGetFileInfoW(fullItem.c_str(), 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME | SHGFI_ICON | SHGFI_SMALLICON)) {
+                            if (sfi.szDisplayName[0] != L'\0') dispName = sfi.szDisplayName;
+                            if (sfi.hIcon) {
+                                hBmp = IconToBitmap(sfi.hIcon, iconSz);
+                                DestroyIcon(sfi.hIcon);
+                            }
+                        }
+                        UINT itemId = 51000 + (UINT)sendToPaths.size();
+                        MENUITEMINFOW mii = { sizeof(mii) };
+                        mii.fMask = MIIM_STRING | MIIM_ID | (hBmp ? MIIM_BITMAP : 0);
+                        mii.wID = itemId;
+                        mii.hbmpItem = hBmp;
+                        mii.dwTypeData = (LPWSTR)dispName.c_str();
+                        InsertMenuItemW(hSendSub, GetMenuItemCount(hSendSub), TRUE, &mii);
+                        sendToPaths.push_back(fullItem);
+                        if (hBmp) sendToBmps.push_back(hBmp);
+                    } while (FindNextFileW(hFind, &fd));
+                    FindClose(hFind);
+
+                    if (!sendToPaths.empty()) {
+                        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                        AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSendSub, i18n.Pick(L"发送到(&N)", L"傳送到(&N)", L"Send to(&N)", L"送る(&N)"));
+                    } else {
+                        DestroyMenu(hSendSub);
+                    }
+                }
+            }
+        }
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+        // Load all installed 3rd-party shell extensions EXCEPT user-blacklisted ones
+        // (avoids loading slow/hanging DLLs like Baidu Netdisk / Quark without modifying Windows Explorer globally)
+        struct LoadedWhitelistHandler {
+            IContextMenu* pCtx = nullptr;
+            IContextMenu2* pCtx2 = nullptr;
+            IContextMenu3* pCtx3 = nullptr;
+            UINT baseId = 0;
+            UINT maxId = 0;
+        };
+        std::vector<LoadedWhitelistHandler> wlHandlers;
+        std::vector<std::pair<UINT, std::wstring>> wlStaticVerbs;
+        const auto& blIds = Config::Get().contextMenuBlacklist;
+        auto isBlacklisted = [&](const std::wstring& id) -> bool {
+            for (const auto& b : blIds) {
+                if (_wcsicmp(b.c_str(), id.c_str()) == 0) return true;
+            }
+            return false;
+        };
+
+        if (!isVirtualFirst && !isNetwork) {
+            std::vector<ShellContextMenuHandlerInfo> allHandlers = GetCachedContextMenuHandlers();
+            bool addedAnyExtItem = false;
+
+            // 1. Non-blacklisted static shell\* verbs (e.g. VS Code, Antigravity IDE, Take Ownership, etc.)
+            UINT nextStaticId = 41000;
+            for (const auto& h : allHandlers) {
+                if (_wcsnicmp(h.clsid.c_str(), L"SHELL:", 6) != 0) continue;
+                if (isDir ? !h.forFolders : !h.forFiles) continue;
+                if (isBlacklisted(h.clsid)) continue;
+
+                std::wstring verbKey = h.clsid.substr(6);
+                std::vector<std::wstring> roots = isDir
+                    ? std::vector<std::wstring>{ L"Directory\\shell\\" + verbKey, L"Folder\\shell\\" + verbKey, L"AllFilesystemObjects\\shell\\" + verbKey }
+                    : std::vector<std::wstring>{ L"*\\shell\\" + verbKey, L"AllFilesystemObjects\\shell\\" + verbKey };
+                std::wstring matchedRoot;
+                for (const auto& rt : roots) {
+                    if (!ReadRegDefaultString(HKEY_CLASSES_ROOT, rt + L"\\command").empty()) {
+                        matchedRoot = rt;
+                        break;
+                    }
+                }
+                if (!matchedRoot.empty() && nextStaticId < 49000) {
+                    std::wstring mui = ResolveShellDisplayString(ReadRegNamedString(HKEY_CLASSES_ROOT, matchedRoot, L"MUIVerb"));
+                    std::wstring defVal = ResolveShellDisplayString(ReadRegDefaultString(HKEY_CLASSES_ROOT, matchedRoot));
+                    std::wstring label = !mui.empty() ? mui : (!defVal.empty() ? defVal : verbKey);
+                    AppendMenuW(hMenu, MF_STRING, nextStaticId, label.c_str());
+                    if (HBITMAP hVerbBmp = GetStaticShellVerbBitmap(matchedRoot)) {
+                        MENUITEMINFOW mii = { sizeof(mii) };
+                        mii.fMask = MIIM_BITMAP;
+                        mii.hbmpItem = hVerbBmp;
+                        SetMenuItemInfoW(hMenu, nextStaticId, FALSE, &mii);
+                    }
+                    wlStaticVerbs.push_back({ nextStaticId, verbKey });
+                    ++nextStaticId;
+                    addedAnyExtItem = true;
+                }
+            }
+
+            // 2. Non-blacklisted COM shellex\ContextMenuHandlers CLSIDs
+            PIDLIST_ABSOLUTE pidlFirstWl = ILCreateFromPathW(firstPath.c_str());
+            if (pidlFirstWl) {
+                IShellFolder* pParentFld = nullptr;
+                PCUITEMID_CHILD pidlFirstRel = nullptr;
+                if (SUCCEEDED(SHBindToParent(pidlFirstWl, IID_IShellFolder, (void**)&pParentFld, &pidlFirstRel)) && pParentFld && pidlFirstRel) {
+                    PIDLIST_ABSOLUTE pidlParentAbs = ILClone(pidlFirstWl);
+                    ILRemoveLastID(pidlParentAbs);
+
+                    std::vector<PCUITEMID_CHILD> relPidls;
+                    relPidls.push_back(pidlFirstRel);
+                    std::vector<PIDLIST_ABSOLUTE> extraAbs;
+                    for (size_t i = 1; i < paths.size(); ++i) {
+                        std::wstring np = Util::NormalizePath(paths[i]);
+                        PIDLIST_ABSOLUTE pAbs = ILCreateFromPathW(np.c_str());
+                        if (pAbs) {
+                            extraAbs.push_back(pAbs);
+                            relPidls.push_back(ILFindLastID(pAbs));
+                        }
+                    }
+
+                    IDataObject* pDataObj = nullptr;
+                    if (SUCCEEDED(SHCreateDataObject(pidlParentAbs, (UINT)relPidls.size(), relPidls.data(), nullptr, IID_PPV_ARGS(&pDataObj))) && pDataObj) {
+                        UINT nextBaseId = 1000;
+                        for (const auto& h : allHandlers) {
+                            if (h.clsid.empty() || h.clsid.front() != L'{') continue;
+                            if (isDir ? !h.forFolders : !h.forFiles) continue;
+                            if (isBlacklisted(h.clsid)) continue;
+                            if (nextBaseId >= 40000) break;
+                            CLSID clsid = { 0 };
+                            if (FAILED(CLSIDFromString(h.clsid.c_str(), &clsid))) continue;
+                            IShellExtInit* pExtInit = nullptr;
+                            if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pExtInit))) && pExtInit) {
+                                if (SUCCEEDED(SafeInitShellExt(pExtInit, pDataObj))) {
+                                    IContextMenu* pCtx = nullptr;
+                                    if (SUCCEEDED(pExtInit->QueryInterface(IID_PPV_ARGS(&pCtx))) && pCtx) {
+                                        int beforeCnt = GetMenuItemCount(hMenu);
+                                        UINT idFirst = nextBaseId;
+                                        UINT idLast = nextBaseId + 999;
+                                        HRESULT hrQ = SafeQueryContextMenu(pCtx, hMenu, (UINT)beforeCnt, idFirst, idLast, CMF_NORMAL | CMF_EXPLORE);
+                                        if (SUCCEEDED(hrQ) && GetMenuItemCount(hMenu) > beforeCnt) {
+                                            LoadedWhitelistHandler lh;
+                                            lh.pCtx = pCtx;
+                                            pCtx->QueryInterface(IID_PPV_ARGS(&lh.pCtx2));
+                                            pCtx->QueryInterface(IID_PPV_ARGS(&lh.pCtx3));
+                                            lh.baseId = idFirst;
+                                            lh.maxId = idLast;
+                                            g_extraCtxMenus2.push_back(lh.pCtx2);
+                                            g_extraCtxMenus3.push_back(lh.pCtx3);
+                                            wlHandlers.push_back(lh);
+                                            nextBaseId += 1000;
+                                            addedAnyExtItem = true;
+                                        } else {
+                                            pCtx->Release();
+                                        }
+                                    }
+                                }
+                                pExtInit->Release();
+                            }
+                        }
+                        pDataObj->Release();
+                    }
+                    for (auto p : extraAbs) ILFree(p);
+                    if (pidlParentAbs) ILFree(pidlParentAbs);
+                    pParentFld->Release();
+                }
+                ILFree(pidlFirstWl);
+            }
+            if (addedAnyExtItem) {
+                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+            }
+        }
+
         AppendMenuW(hMenu, MF_STRING, 50005, i18n.Pick(L"显示系统完整右键菜单(&S)...", L"顯示系統完整右鍵功能表(&S)...", L"Show System Context Menu(&S)...", L"システム コンテキスト メニューを表示(&S)..."));
         AppendMenuW(hMenu, MF_STRING, 50006, i18n.Pick(L"属性(&P)", L"內容(&P)", L"Properties(&P)", L"プロパティ(&P)"));
 
         if (GetCapture()) ReleaseCapture();
+        if (!wlHandlers.empty()) {
+            SetWindowSubclass(hwnd, ContextMenuSubclassProc, 9999, 0);
+        }
         int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, ptScreen.x, ptScreen.y, 0, hwnd, nullptr);
+        if (!wlHandlers.empty()) {
+            RemoveWindowSubclass(hwnd, ContextMenuSubclassProc, 9999);
+        }
+        g_extraCtxMenus2.clear();
+        g_extraCtxMenus3.clear();
         DestroyMenu(hMenu);
+        for (HBITMAP hBmp : sendToBmps) {
+            if (hBmp) DeleteObject(hBmp);
+        }
+
+        if (cmd == 50010 && !isVirtualFirst) {
+            // Create shortcut in the same directory
+            wchar_t dirBuf[MAX_PATH] = { 0 };
+            StringCchCopyW(dirBuf, MAX_PATH, firstPath.c_str());
+            PathRemoveFileSpecW(dirBuf);
+            std::wstring parentDir(dirBuf);
+            std::wstring baseName = PathFindFileNameW(firstPath.c_str());
+            if (!isDir) {
+                wchar_t stemBuf[MAX_PATH] = { 0 };
+                StringCchCopyW(stemBuf, MAX_PATH, baseName.c_str());
+                PathRemoveExtensionW(stemBuf);
+                if (stemBuf[0] != L'\0') baseName = stemBuf;
+            }
+            std::wstring suffix = i18n.Pick(L" - 快捷方式", L" - 捷徑", L" - Shortcut", L" - ショートカット");
+            std::wstring lnkPath = Util::CombinePath(parentDir, baseName + suffix + L".lnk");
+            int n = 2;
+            while (PathFileExistsW(lnkPath.c_str()) && n < 100) {
+                lnkPath = Util::CombinePath(parentDir, baseName + suffix + L" (" + std::to_wstring(n++) + L").lnk");
+            }
+            IShellLinkW* psl = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&psl))) && psl) {
+                psl->SetPath(firstPath.c_str());
+                psl->SetWorkingDirectory(isDir ? firstPath.c_str() : parentDir.c_str());
+                IPersistFile* ppf = nullptr;
+                if (SUCCEEDED(psl->QueryInterface(IID_PPV_ARGS(&ppf))) && ppf) {
+                    ppf->Save(lnkPath.c_str(), TRUE);
+                    ppf->Release();
+                }
+                psl->Release();
+                PostMessageW(hwnd, WM_USER + 1, 0, 0);
+            }
+            return true;
+        }
+        if (cmd >= 51000 && cmd < 51000 + (int)sendToPaths.size()) {
+            std::wstring targetSendTo = sendToPaths[cmd - 51000];
+            bool handled = false;
+            // Fast path: resolve .lnk to a folder or executable
+            const wchar_t* ext = PathFindExtensionW(targetSendTo.c_str());
+            if (_wcsicmp(ext, L".lnk") == 0) {
+                IShellLinkW* psl = nullptr;
+                if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&psl))) && psl) {
+                    IPersistFile* ppf = nullptr;
+                    if (SUCCEEDED(psl->QueryInterface(IID_PPV_ARGS(&ppf))) && ppf) {
+                        if (SUCCEEDED(ppf->Load(targetSendTo.c_str(), STGM_READ))) {
+                            wchar_t resolved[MAX_PATH] = { 0 };
+                            if (SUCCEEDED(psl->GetPath(resolved, MAX_PATH, nullptr, 0)) && resolved[0] != L'\0') {
+                                if (PathIsDirectoryW(resolved)) {
+                                    CopyOrMoveFiles(hwnd, resolved, paths, false);
+                                    handled = true;
+                                } else if (PathFileExistsW(resolved)) {
+                                    std::wstring args;
+                                    for (const auto& p : paths) {
+                                        if (!args.empty()) args += L" ";
+                                        args += L"\"" + p + L"\"";
+                                    }
+                                    ShellExecuteW(hwnd, L"open", resolved, args.c_str(), nullptr, SW_SHOWNORMAL);
+                                    handled = true;
+                                }
+                            }
+                        }
+                        ppf->Release();
+                    }
+                    psl->Release();
+                }
+            }
+            // Fallback: OLE IDropTarget drop onto the SendTo item (handles DeskLink, ZFSendToTarget, MAPIMail, etc.)
+            if (!handled) {
+                PIDLIST_ABSOLUTE pidlSendTo = ILCreateFromPathW(targetSendTo.c_str());
+                PIDLIST_ABSOLUTE pidlFirstSrc = ILCreateFromPathW(firstPath.c_str());
+                if (pidlSendTo && pidlFirstSrc) {
+                    IShellFolder* pStFolder = nullptr;
+                    PCUITEMID_CHILD pidlStRel = nullptr;
+                    IDropTarget* pDrop = nullptr;
+                    if (SUCCEEDED(SHBindToParent(pidlSendTo, IID_IShellFolder, (void**)&pStFolder, &pidlStRel)) && pStFolder && pidlStRel) {
+                        if (SUCCEEDED(pStFolder->GetUIObjectOf(hwnd, 1, &pidlStRel, IID_IDropTarget, nullptr, (void**)&pDrop)) && pDrop) {
+                            PIDLIST_ABSOLUTE pidlParentAbs = ILClone(pidlFirstSrc);
+                            ILRemoveLastID(pidlParentAbs);
+                            std::vector<PCUITEMID_CHILD> relPidls;
+                            relPidls.push_back(ILFindLastID(pidlFirstSrc));
+                            std::vector<PIDLIST_ABSOLUTE> extraSrc;
+                            for (size_t i = 1; i < paths.size(); ++i) {
+                                PIDLIST_ABSOLUTE pA = ILCreateFromPathW(Util::NormalizePath(paths[i]).c_str());
+                                if (pA) {
+                                    extraSrc.push_back(pA);
+                                    relPidls.push_back(ILFindLastID(pA));
+                                }
+                            }
+                            IDataObject* pDataObj = nullptr;
+                            if (SUCCEEDED(SHCreateDataObject(pidlParentAbs, (UINT)relPidls.size(), relPidls.data(), nullptr, IID_PPV_ARGS(&pDataObj))) && pDataObj) {
+                                DWORD eff = DROPEFFECT_COPY | DROPEFFECT_LINK;
+                                POINTL ptl = { 0, 0 };
+                                if (SUCCEEDED(pDrop->DragEnter(pDataObj, 0, ptl, &eff))) {
+                                    eff = DROPEFFECT_COPY | DROPEFFECT_LINK;
+                                    pDrop->Drop(pDataObj, 0, ptl, &eff);
+                                }
+                                pDataObj->Release();
+                            }
+                            for (auto p : extraSrc) ILFree(p);
+                            if (pidlParentAbs) ILFree(pidlParentAbs);
+                            pDrop->Release();
+                        }
+                        pStFolder->Release();
+                    }
+                }
+                if (pidlSendTo) ILFree(pidlSendTo);
+                if (pidlFirstSrc) ILFree(pidlFirstSrc);
+            }
+            return true;
+        }
+
+        // Invoke whitelisted extension command if selected
+        bool invokedWhitelist = false;
+        if (cmd >= 41000 && cmd < 49000) {
+            for (const auto& sv : wlStaticVerbs) {
+                if (sv.first == (UINT)cmd) {
+                    ExecuteStaticShellVerb(hwnd, sv.second, firstPath, isDir);
+                    invokedWhitelist = true;
+                    break;
+                }
+            }
+        } else if (cmd >= 1000 && cmd < 40000) {
+            for (auto& lh : wlHandlers) {
+                if ((UINT)cmd >= lh.baseId && (UINT)cmd <= lh.maxId && lh.pCtx) {
+                    CMINVOKECOMMANDINFOEX cmi = { 0 };
+                    cmi.cbSize = sizeof(cmi);
+                    cmi.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+                    cmi.hwnd = hwnd;
+                    cmi.ptInvoke = ptScreen;
+                    cmi.lpVerb = MAKEINTRESOURCEA((UINT)cmd - lh.baseId);
+                    cmi.lpVerbW = MAKEINTRESOURCEW((UINT)cmd - lh.baseId);
+                    cmi.nShow = SW_SHOWNORMAL;
+                    SafeInvokeContextCommand(lh.pCtx, &cmi);
+                    invokedWhitelist = true;
+                    break;
+                }
+            }
+        }
+        for (auto& lh : wlHandlers) {
+            if (lh.pCtx3) lh.pCtx3->Release();
+            if (lh.pCtx2) lh.pCtx2->Release();
+            if (lh.pCtx) lh.pCtx->Release();
+        }
+        if (invokedWhitelist) return true;
 
         if (cmd == 0) return true;
-        if (cmd == CMD_NEOMDIE_OPEN_NEW_TAB || cmd == CMD_NEOMDIE_OPEN_BG_TAB ||
-            cmd == CMD_NEOMDIE_OPEN_SPLIT || cmd == CMD_NEOMDIE_OPEN_EXPLORER ||
-            cmd == CMD_NEOMDIE_COPY_PATH || cmd == CMD_NEOMDIE_ADD_LINKS ||
-            cmd == CMD_NEOMDIE_PIN_QUICKACCESS || cmd == CMD_NEOMDIE_UNPIN_QUICKACCESS ||
-            cmd == CMD_NEOMDIE_TERMINAL) {
+        if (cmd >= 0x7101 && cmd <= 0x71FF) {
             if (onCustomCommand) onCustomCommand(cmd, firstPath);
+            return true;
+        }
+        if (cmd == 50007) {
+            OpenItem(hwnd, firstPath);
+            return true;
+        }
+        if (cmd == 50008) {
+            OPENASINFO oai = { 0 };
+            oai.pcszFile = firstPath.c_str();
+            oai.pcszClass = nullptr;
+            oai.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+            if (FAILED(SHOpenWithDialog(hwnd, &oai))) {
+                ShellExecuteW(hwnd, L"openas", firstPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
             return true;
         }
         if (cmd == 50001) {
@@ -2009,21 +2842,24 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
             CopyFilesToClipboard(hwnd, paths, false);
             return true;
         }
+        if (cmd == 50009) {
+            PasteFilesFromClipboard(hwnd, firstPath);
+            return true;
+        }
         if (cmd == 50003) {
             DeleteFiles(hwnd, paths, false);
             return true;
         }
         if (cmd == 50004) {
-            PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(40017, 0), 0);
+            PostMessageW(hwnd, WM_KEYDOWN, VK_F2, 0);
             return true;
         }
         if (cmd == 50006) {
             ShowItemProperties(hwnd, firstPath);
             return true;
         }
+        // cmd == 50005 falls through to full Windows Shell IContextMenu below
     }
-
-    bool isVirtualFirst = IsVirtualShellPath(firstPath);
     PIDLIST_ABSOLUTE pidlFirst = nullptr;
     if (firstPath == L"This PC" || firstPath == L"此电脑" || firstPath == L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
         SHParseDisplayName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", nullptr, &pidlFirst, 0, nullptr);
@@ -2379,11 +3215,13 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     }
 
-    // 6. Query Shell Background Context Menu (for 3rd-party extensions like Git, VSCode, Terminal, etc.)
+    // 6. Query Shell Background Context Menu (skipped in Lightweight mode unless Shift is held)
     IContextMenu* pContextMenu = nullptr;
     IShellFolder* pFolder = nullptr;
+    bool bgShiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool bgLightweight = Config::Get().lightweightContextMenu && !bgShiftHeld;
 
-    if (canCreate) {
+    if (canCreate && !bgLightweight) {
         IShellItem* pItem = CreateShellItemFromPathOrPidl(currentDir);
         if (pItem) {
             HRESULT hr = pItem->BindToHandler(nullptr, BHID_SFObject, IID_PPV_ARGS(&pFolder));
@@ -2392,6 +3230,10 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
             }
             pItem->Release();
         }
+    }
+
+    if (bgLightweight && canCreate) {
+        AppendMenuW(hMenu, MF_STRING, 50005, i18n.Pick(L"显示系统完整右键菜单(&S)...", L"顯示系統完整右鍵功能表(&S)...", L"Show System Context Menu(&S)...", L"システム コンテキスト メニューを表示(&S)..."));
     }
 
     if (pContextMenu) {
@@ -2480,6 +3322,15 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
     if (g_pContextMenu2) { g_pContextMenu2->Release(); g_pContextMenu2 = nullptr; }
 
     DestroyMenu(hMenu);
+
+    if (cmd == 50005 && bgLightweight) {
+        // User requested full system background context menu once
+        bool saved = Config::Get().lightweightContextMenu;
+        Config::Get().lightweightContextMenu = false;
+        bool res = ShowBackgroundContextMenu(hwnd, currentDir, ptScreen, currentViewMode, currentSortCol, sortAsc, foldersFirst, onCustomCommand);
+        Config::Get().lightweightContextMenu = saved;
+        return res;
+    }
 
     if (cmd >= 0x7100) {
         if (pContextMenu) { pContextMenu->Release(); pContextMenu = nullptr; }
@@ -4173,7 +5024,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.2.1";
+        const std::wstring currentVer = L"v1.2.2";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

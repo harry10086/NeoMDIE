@@ -342,7 +342,7 @@ void MultiPaneContainer::LayoutChildren() {
 
   int splitW = Theme::Get().Scale(6, m_hwnd);
   int count = GetPaneCount();
-  int headerH = (count > 1) ? Theme::Get().Scale(26, m_hwnd) : 0;
+  int headerH = (count > 1) ? Theme::Get().Scale(28, m_hwnd) : 0;
   int borderPad = 1;
 
   auto positionPane = [&](int idx, int x, int y, int w, int h) {
@@ -483,67 +483,87 @@ LRESULT MultiPaneContainer::HandleHeaderMessage(HWND hwnd, UINT msg,
     HGDIOBJ oldBm = SelectObject(hdc, hbm);
 
     bool isActive = (paneIdx == m_activePane);
+    bool isDark = Theme::Get().IsDarkMode();
+    COLORREF accent = Theme::Get().ClrAccent();
+    auto blendClr = [](COLORREF base, COLORREF tint, int pct) -> COLORREF {
+      int r = (GetRValue(base) * (100 - pct) + GetRValue(tint) * pct) / 100;
+      int g = (GetGValue(base) * (100 - pct) + GetGValue(tint) * pct) / 100;
+      int b = (GetBValue(base) * (100 - pct) + GetBValue(tint) * pct) / 100;
+      return RGB(r, g, b);
+    };
 
-    // Header Background: refined modern surface
-    HBRUSH hbrBg = isActive ? Theme::Get().BrushHover() : Theme::Get().BrushSurface();
+    // Header Background: active pane uses an unmistakable accent-tinted header bar
+    COLORREF bgClr = isActive
+        ? (isDark ? blendClr(Theme::Get().ClrSurface(), accent, 24)
+                  : blendClr(RGB(255, 255, 255), accent, 14))
+        : Theme::Get().ClrSurface();
+    HBRUSH hbrBg = CreateSolidBrush(bgClr);
     FillRect(hdc, &rc, hbrBg);
+    DeleteObject(hbrBg);
 
-    // Modern left accent bar for active pane
+    // Bottom border line: crisp 2px accent bar on active pane, subtle 1px border on inactive pane
     if (isActive) {
-      RECT rcAccent = {rc.left, rc.top, rc.left + Theme::Get().Scale(4, hwnd), rc.bottom - 1};
-      HBRUSH hbrAccent = CreateSolidBrush(Theme::Get().ClrAccent());
-      FillRect(hdc, &rcAccent, hbrAccent);
-      DeleteObject(hbrAccent);
+      int barH = Theme::Get().Scale(2, hwnd);
+      RECT rcBottom = { 0, rc.bottom - barH, rc.right, rc.bottom };
+      HBRUSH hbrAcc = CreateSolidBrush(accent);
+      FillRect(hdc, &rcBottom, hbrAcc);
+      DeleteObject(hbrAcc);
+    } else {
+      HPEN hPen = Theme::Get().PenBorder();
+      HGDIOBJ oldPen = SelectObject(hdc, hPen);
+      MoveToEx(hdc, 0, rc.bottom - 1, nullptr);
+      LineTo(hdc, rc.right, rc.bottom - 1);
+      SelectObject(hdc, oldPen);
     }
-
-    // Bottom border line
-    HPEN hPen = Theme::Get().PenBorder();
-    HGDIOBJ oldPen = SelectObject(hdc, hPen);
-    MoveToEx(hdc, 0, rc.bottom - 1, nullptr);
-    LineTo(hdc, rc.right, rc.bottom - 1);
-    SelectObject(hdc, oldPen);
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc,
                  isActive ? Theme::Get().ClrTextPrimary() : Theme::Get().ClrTextSecondary());
-    HFONT hFont = Theme::Get().GetUIFont(hwnd);
+    HFONT hFont = isActive ? Theme::Get().GetUIFontBold(hwnd) : Theme::Get().GetUIFont(hwnd);
     HGDIOBJ oldFont = SelectObject(hdc, hFont);
 
-    int btnW = Theme::Get().Scale(24, hwnd);
-    RECT rcClose = {rc.right - btnW, 0, rc.right, rc.bottom - 1};
-    RECT rcMax = {rc.right - btnW * 2, 0, rc.right - btnW, rc.bottom - 1};
+    int btnW = Theme::Get().Scale(26, hwnd);
+    int btnBottom = isActive ? (rc.bottom - Theme::Get().Scale(2, hwnd)) : (rc.bottom - 1);
+    RECT rcClose = { rc.right - btnW, 0, rc.right, btnBottom };
+    RECT rcMax = { rc.right - btnW * 2, 0, rc.right - btnW, btnBottom };
 
-    // Button hover effects
+    // Button hover effects (use contrasting pill so hover is always visible on both active & inactive headers)
     if (s_headerHoverPane == paneIdx) {
+      int rad = Theme::Get().Scale(5, hwnd);
       if (s_headerHoverBtn == 1) {
-        HBRUSH hbrHov = Theme::Get().BrushHover();
-        HGDIOBJ oldBrush = SelectObject(hdc, hbrHov);
-        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, rcMax.left + 2, rcMax.top + 2, rcMax.right - 2, rcMax.bottom - 2, 8, 8);
-        SelectObject(hdc, oldBrush);
-        SelectObject(hdc, oldPen);
+        COLORREF maxHovClr = isActive
+            ? (isDark ? blendClr(bgClr, RGB(255, 255, 255), 18) : blendClr(bgClr, accent, 20))
+            : Theme::Get().ClrHover();
+        RECT rcMaxPill = { rcMax.left + 2, rcMax.top + 2, rcMax.right - 2, rcMax.bottom - 2 };
+        Theme::Get().FillSmoothRoundRect(hdc, rcMaxPill, rad, maxHovClr);
       } else if (s_headerHoverBtn == 2) {
-        HBRUSH hbrCloseHov = CreateSolidBrush(RGB(232, 17, 35));
-        HGDIOBJ oldBrush = SelectObject(hdc, hbrCloseHov);
-        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, rcClose.left + 2, rcClose.top + 2, rcClose.right - 2, rcClose.bottom - 2, 8, 8);
-        SelectObject(hdc, oldBrush);
-        SelectObject(hdc, oldPen);
-        DeleteObject(hbrCloseHov);
+        RECT rcClosePill = { rcClose.left + 2, rcClose.top + 2, rcClose.right - 2, rcClose.bottom - 2 };
+        Theme::Get().FillSmoothRoundRect(hdc, rcClosePill, rad, RGB(232, 17, 35));
       }
     }
 
-    // Path & Folder Icon
+    // Small status dot/folder icon + Path text
+    int iconPadL = Theme::Get().Scale(8, hwnd);
+    int iconW = Theme::Get().Scale(16, hwnd);
+    HFONT hPathIconFont = Theme::Get().GetIconFont(12, hwnd);
+    HGDIOBJ oldPathIconF = SelectObject(hdc, hPathIconFont);
+    SetTextColor(hdc, isActive ? accent : Theme::Get().ClrTextSecondary());
+    RECT rcIcon = { rc.left + iconPadL, 0, rc.left + iconPadL + iconW, btnBottom };
+    wchar_t fldGlyph[2] = { (wchar_t)0xE8B7, 0 };
+    DrawTextW(hdc, fldGlyph, 1, &rcIcon, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldPathIconF);
+    DeleteObject(hPathIconFont);
+
+    SetTextColor(hdc, isActive ? Theme::Get().ClrTextPrimary() : Theme::Get().ClrTextSecondary());
     std::wstring path = m_panes[paneIdx].GetCurrentPath();
     if (path.empty())
       path = L"This PC";
-    std::wstring titleText = L" [ " + path + L" ]";
 
-    RECT rcText = {rc.left + Theme::Get().Scale(6, hwnd), 0,
-                   rc.right - btnW * 2 - Theme::Get().Scale(4, hwnd),
-                   rc.bottom - 1};
-    DrawTextW(hdc, titleText.c_str(), -1, &rcText,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT rcText = { rcIcon.right + Theme::Get().Scale(2, hwnd), 0,
+                    rc.right - btnW * 2 - Theme::Get().Scale(4, hwnd),
+                    btnBottom };
+    DrawTextW(hdc, path.c_str(), -1, &rcText,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // Header buttons: Maximize/Restore, Close
     COLORREF btnClr =
@@ -606,7 +626,7 @@ LRESULT MultiPaneContainer::HandleHeaderMessage(HWND hwnd, UINT msg,
       }
     }
 
-    int btnW = Theme::Get().Scale(24, hwnd);
+    int btnW = Theme::Get().Scale(26, hwnd);
     int newHover = 0;
     if (x >= rc.right - btnW && x <= rc.right) {
       newHover = 2; // Close
@@ -636,7 +656,7 @@ LRESULT MultiPaneContainer::HandleHeaderMessage(HWND hwnd, UINT msg,
     GetClientRect(hwnd, &rc);
     int x = GET_X_LPARAM(lParam);
     int y = GET_Y_LPARAM(lParam);
-    int btnW = Theme::Get().Scale(24, hwnd);
+    int btnW = Theme::Get().Scale(26, hwnd);
 
     if (x >= rc.right - btnW && x <= rc.right) {
       if (GetPaneCount() > 1) {

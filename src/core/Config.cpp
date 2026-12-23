@@ -66,6 +66,7 @@ void Config::Load() {
     showHidden = GetPrivateProfileIntW(secGeneral, L"ShowHidden", 0, m_iniPath.c_str()) != 0;
     hideDotFiles = GetPrivateProfileIntW(secGeneral, L"HideDotFiles", 0, m_iniPath.c_str()) != 0;
     showItemCheckBoxes = GetPrivateProfileIntW(secGeneral, L"ShowItemCheckBoxes", 0, m_iniPath.c_str()) != 0;
+    lightweightContextMenu = GetPrivateProfileIntW(secGeneral, L"LightweightContextMenu", 0, m_iniPath.c_str()) != 0;
     listDensity = GetPrivateProfileIntW(secGeneral, L"ListDensity", 1, m_iniPath.c_str());
     listScale = GetPrivateProfileIntW(secGeneral, L"ListScale", 1, m_iniPath.c_str());
     foldersFirst = GetPrivateProfileIntW(secGeneral, L"FoldersFirst", 1, m_iniPath.c_str()) != 0;
@@ -143,6 +144,23 @@ void Config::Load() {
         }
         if (quickAccessFolders.empty()) {
             InitDefaultQuickAccess();
+        }
+    }
+
+    // Context Menu Blacklist (CLSIDs / SHELL:verbs excluded in blacklist mode)
+    contextMenuBlacklist.clear();
+    const wchar_t* secBl = L"ContextMenuBlacklist";
+    int blCount = GetPrivateProfileIntW(secBl, L"Count", 0, m_iniPath.c_str());
+    for (int i = 0; i < blCount; ++i) {
+        wchar_t k[32], v[128];
+        StringCchPrintfW(k, 32, L"ID%d", i);
+        GetPrivateProfileStringW(secBl, k, L"", v, 128, m_iniPath.c_str());
+        if (v[0] != L'\0') {
+            std::wstring s = v;
+            if (std::find_if(contextMenuBlacklist.begin(), contextMenuBlacklist.end(),
+                [&](const std::wstring& e) { return _wcsicmp(e.c_str(), s.c_str()) == 0; }) == contextMenuBlacklist.end()) {
+                contextMenuBlacklist.push_back(s);
+            }
         }
     }
 
@@ -490,6 +508,7 @@ void Config::Save() {
     out << L"ShowHidden=" << (showHidden ? 1 : 0) << L"\r\n";
     out << L"HideDotFiles=" << (hideDotFiles ? 1 : 0) << L"\r\n";
     out << L"ShowItemCheckBoxes=" << (showItemCheckBoxes ? 1 : 0) << L"\r\n";
+    out << L"LightweightContextMenu=" << (lightweightContextMenu ? 1 : 0) << L"\r\n";
     out << L"ListDensity=" << listDensity << L"\r\n";
     out << L"ListScale=" << listScale << L"\r\n";
     out << L"FoldersFirst=" << (foldersFirst ? 1 : 0) << L"\r\n";
@@ -542,6 +561,14 @@ void Config::Save() {
     out << L"Count=" << quickAccessFolders.size() << L"\r\n";
     for (size_t i = 0; i < quickAccessFolders.size(); ++i) {
         out << L"Folder" << i << L"=" << quickAccessFolders[i] << L"\r\n";
+    }
+    out << L"\r\n";
+
+    // Context Menu Blacklist
+    out << L"[ContextMenuBlacklist]\r\n";
+    out << L"Count=" << contextMenuBlacklist.size() << L"\r\n";
+    for (size_t i = 0; i < contextMenuBlacklist.size(); ++i) {
+        out << L"ID" << i << L"=" << contextMenuBlacklist[i] << L"\r\n";
     }
     out << L"\r\n";
 
