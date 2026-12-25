@@ -140,7 +140,8 @@ public:
     bool showHidden = false;
     bool hideDotFiles = false;  // 默认隐藏 . 开头的点文件/点文件夹
     bool showItemCheckBoxes = false; // 项目复选框 (Item check boxes)
-    bool lightweightContextMenu = false; // 右键扩展黑名单屏蔽模式（防百度云/夸克等卡顿，默认加载其余全部扩展）
+    bool lightweightContextMenu = false; // 启用右键扩展黑名单屏蔽（防百度云/夸克等卡顿，通过系统 Blocked 列表同步生效）
+    bool syncBlacklistToSystem = true;   // 保留字段以兼容旧配置（现统一使用 HKCU\...\Shell Extensions\Blocked）
     std::vector<std::wstring> contextMenuBlacklist; // 屏蔽的第三方右键扩展 CLSID / SHELL:verb 黑名单
     int listDensity = 1;       // 间距调整: 0: 紧凑, 1: 适中 (默认), 2: 宽松
     int listScale = 1;         // 放大调整: 0: 偏小 (9pt/90%), 1: 标准 (10pt/100%, 默认), 2: 放大 (12pt/125%)

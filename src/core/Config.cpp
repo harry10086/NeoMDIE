@@ -67,6 +67,7 @@ void Config::Load() {
     hideDotFiles = GetPrivateProfileIntW(secGeneral, L"HideDotFiles", 0, m_iniPath.c_str()) != 0;
     showItemCheckBoxes = GetPrivateProfileIntW(secGeneral, L"ShowItemCheckBoxes", 0, m_iniPath.c_str()) != 0;
     lightweightContextMenu = GetPrivateProfileIntW(secGeneral, L"LightweightContextMenu", 0, m_iniPath.c_str()) != 0;
+    syncBlacklistToSystem = GetPrivateProfileIntW(secGeneral, L"SyncBlacklistToSystem", 1, m_iniPath.c_str()) != 0;
     listDensity = GetPrivateProfileIntW(secGeneral, L"ListDensity", 1, m_iniPath.c_str());
     listScale = GetPrivateProfileIntW(secGeneral, L"ListScale", 1, m_iniPath.c_str());
     foldersFirst = GetPrivateProfileIntW(secGeneral, L"FoldersFirst", 1, m_iniPath.c_str()) != 0;
@@ -509,6 +510,7 @@ void Config::Save() {
     out << L"HideDotFiles=" << (hideDotFiles ? 1 : 0) << L"\r\n";
     out << L"ShowItemCheckBoxes=" << (showItemCheckBoxes ? 1 : 0) << L"\r\n";
     out << L"LightweightContextMenu=" << (lightweightContextMenu ? 1 : 0) << L"\r\n";
+    out << L"SyncBlacklistToSystem=" << (syncBlacklistToSystem ? 1 : 0) << L"\r\n";
     out << L"ListDensity=" << listDensity << L"\r\n";
     out << L"ListScale=" << listScale << L"\r\n";
     out << L"FoldersFirst=" << (foldersFirst ? 1 : 0) << L"\r\n";

@@ -2233,6 +2233,74 @@ static std::vector<ShellContextMenuHandlerInfo> GetCachedContextMenuHandlers() {
     return s_ctxHandlerCache;
 }
 
+bool SyncSystemShellExtensionsBlocked(const std::vector<std::wstring>& blacklistIds, bool enable) {
+    static const wchar_t* kBlockedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked";
+    static const wchar_t* kTagValue = L"Blocked by NeoMDIE";
+
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kBlockedKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    // Build set of desired uppercase CLSIDs (only COM handlers can be blocked via Shell Extensions\Blocked)
+    std::vector<std::wstring> desired;
+    if (enable) {
+        for (const auto& id : blacklistIds) {
+            if (id.size() >= 38 && id.front() == L'{' && id.back() == L'}') {
+                std::wstring up = id;
+                for (auto& ch : up) ch = (wchar_t)towupper(ch);
+                if (std::find(desired.begin(), desired.end(), up) == desired.end()) {
+                    desired.push_back(std::move(up));
+                }
+            }
+        }
+    }
+
+    // 1. Enumerate existing values and remove only NeoMDIE-managed ones that are no longer desired
+    std::vector<std::wstring> toDelete;
+    DWORD idx = 0;
+    while (true) {
+        wchar_t valName[256] = { 0 };
+        DWORD nameLen = 256;
+        wchar_t valData[256] = { 0 };
+        DWORD dataSize = sizeof(valData);
+        DWORD type = 0;
+        LONG rc = RegEnumValueW(hKey, idx++, valName, &nameLen, nullptr, &type, (LPBYTE)valData, &dataSize);
+        if (rc != ERROR_SUCCESS) break;
+        if (type == REG_SZ && wcscmp(valData, kTagValue) == 0) {
+            std::wstring curUpper = valName;
+            for (auto& ch : curUpper) ch = (wchar_t)towupper(ch);
+            if (std::find(desired.begin(), desired.end(), curUpper) == desired.end()) {
+                toDelete.push_back(valName);
+            }
+        }
+    }
+    bool changed = false;
+    for (const auto& name : toDelete) {
+        if (RegDeleteValueW(hKey, name.c_str()) == ERROR_SUCCESS) {
+            changed = true;
+        }
+    }
+
+    // 2. Write desired NeoMDIE-managed blocked CLSIDs (never overwrite another app's entry)
+    DWORD tagBytes = (DWORD)((wcslen(kTagValue) + 1) * sizeof(wchar_t));
+    for (const auto& clsid : desired) {
+        DWORD existingType = 0;
+        if (RegQueryValueExW(hKey, clsid.c_str(), nullptr, &existingType, nullptr, nullptr) == ERROR_SUCCESS) {
+            continue; // Already blocked (by NeoMDIE or user/another tool)
+        }
+        if (RegSetValueExW(hKey, clsid.c_str(), 0, REG_SZ, (const BYTE*)kTagValue, tagBytes) == ERROR_SUCCESS) {
+            changed = true;
+        }
+    }
+
+    RegCloseKey(hKey);
+    if (changed) {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    }
+    return true;
+}
+
 std::vector<ShellContextMenuHandlerInfo> EnumerateInstalledContextMenuHandlers() {
     auto& i18n = I18n::Get();
     struct Acc {
@@ -2386,7 +2454,10 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
 
     bool isVirtualFirst = IsVirtualShellPath(firstPath);
     bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    bool useLightweight = (isNetwork || Config::Get().lightweightContextMenu) && !shiftHeld;
+    // Local items always use the 100% full native Windows context menu;
+    // blacklisted COM CLSIDs are blocked cleanly via HKCU\...\Shell Extensions\Blocked.
+    // Network shares still default to the fast lightweight menu unless Shift is held.
+    bool useLightweight = isNetwork && !shiftHeld;
 
     auto appendFolderIconSubmenu = [&](HMENU hParentMenu) {
         if (!isVirtualFirst && FolderIconCustomizer::CanCustomizeFolder(firstPath)) {
@@ -3215,11 +3286,10 @@ bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT 
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     }
 
-    // 6. Query Shell Background Context Menu (skipped in Lightweight mode unless Shift is held)
+    // 6. Query Shell Background Context Menu (full native menu; blacklisted COM CLSIDs are blocked by Windows Shell)
     IContextMenu* pContextMenu = nullptr;
     IShellFolder* pFolder = nullptr;
-    bool bgShiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    bool bgLightweight = Config::Get().lightweightContextMenu && !bgShiftHeld;
+    bool bgLightweight = false;
 
     if (canCreate && !bgLightweight) {
         IShellItem* pItem = CreateShellItemFromPathOrPidl(currentDir);
@@ -5024,7 +5094,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.2.2";
+        const std::wstring currentVer = L"v1.2.3";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

@@ -869,7 +869,13 @@ static bool ShowContextMenuWhitelistDialog(HWND hwndOwner, std::vector<std::wstr
 
   WhitelistDlgState st;
   st.hwndOwner = hwndOwner;
-  st.handlers = ShellUtils::EnumerateInstalledContextMenuHandlers();
+  // Windows Shell Extensions\Blocked only blocks COM {CLSID} handlers (the ones that load DLLs and cause hangs).
+  auto allHandlers = ShellUtils::EnumerateInstalledContextMenuHandlers();
+  for (auto& h : allHandlers) {
+    if (h.clsid.size() >= 38 && h.clsid.front() == L'{' && h.clsid.back() == L'}') {
+      st.handlers.push_back(std::move(h));
+    }
+  }
 
   HWND hwndDlg = CreateWindowExW(
       WS_EX_DLGMODALFRAME, WHITELIST_DLG_CLASS,
@@ -886,15 +892,15 @@ static bool ShowContextMenuWhitelistDialog(HWND hwndOwner, std::vector<std::wstr
   int cliW = rcCli.right - rcCli.left;
   int cliH = rcCli.bottom - rcCli.top;
   int pad = Theme::Get().Scale(14, hwndDlg);
-  int tipH = Theme::Get().Scale(36, hwndDlg);
+  int tipH = Theme::Get().Scale(40, hwndDlg);
 
   HWND hTip = CreateWindowExW(
       0, L"STATIC",
       i18n.Pick(
-          L"勾选需要屏蔽的卡顿扩展（如百度云、夸克网盘等）；未勾选的扩展将默认全部正常加载（不影响系统资源管理器），鼠标悬停可看完整路径。",
-          L"勾選需要封鎖的卡頓擴充（如百度雲、夸克網盤等）；未勾選的擴充預設全部正常載入（不影響系統檔案總管），滑鼠懸停可看完整路徑。",
-          L"Check slow extensions to block (e.g. Baidu, Quark). Unchecked items load normally by default without affecting Explorer. Hover for full path.",
-          L"ブロックしたい重い拡張をチェックしてください。未選択の拡張は既定で読み込まれます（エクスプローラーには影響しません）。"),
+          L"勾选要屏蔽的卡顿 COM 扩展（如百度云、夸克网盘），NeoMDIE 与系统资源管理器将同步隐藏对应项，取消勾选即恢复；鼠标悬停可看完整路径。",
+          L"勾選要封鎖的卡頓 COM 擴充（如百度雲、夸克網盤），NeoMDIE 與系統檔案總管將同步隱藏對應項，取消勾選即恢復；滑鼠懸停可看完整路徑。",
+          L"Check slow COM extensions to hide (e.g. Baidu, Quark) in both NeoMDIE and Explorer. Uncheck to restore. Hover for full path.",
+          L"ブロックする重い COM 拡張を選択してください。NeoMDIE とエクスプローラーで同期して非表示になり、解除すると復元されます。"),
       WS_CHILD | WS_VISIBLE,
       pad, pad, cliW - pad * 2, tipH,
       hwndDlg, nullptr, hInst, nullptr);
@@ -903,7 +909,7 @@ static bool ShowContextMenuWhitelistDialog(HWND hwndOwner, std::vector<std::wstr
   int btnH = Theme::Get().Scale(30, hwndDlg);
   int btnY = cliH - pad - btnH;
   int listTop = pad + tipH + Theme::Get().Scale(6, hwndDlg);
-  int listH = btnY - listTop - Theme::Get().Scale(12, hwndDlg);
+  int listH = btnY - listTop - Theme::Get().Scale(10, hwndDlg);
 
   HWND hList = CreateWindowExW(
       WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -1411,7 +1417,7 @@ void SettingsDialog::CreateControls(HWND hwnd) {
                                    y4, 347, cfg.showItemCheckBoxes);
   y4 += lineH + spacing;
 
-  s_hChkLightweightMenu = createChk(5, i18n.Pick(L"启用右键扩展黑名单屏蔽（防百度云/夸克等卡顿，其余扩展默认全加载）", L"啟用右鍵擴充黑名單封鎖（防百度雲/誇克等卡頓，其餘擴充預設全載入）", L"Enable context menu blacklist (skip slow extensions like Baidu/Quark; load all others)", L"右クリック拡張ブラックリストを有効にする（重い拡張のみ除外）"),
+  s_hChkLightweightMenu = createChk(5, i18n.Pick(L"启用右键扩展黑名单屏蔽（防百度云/夸克等卡顿，与系统资源管理器同步）", L"啟用右鍵擴充黑名單封鎖（防百度雲/誇克等卡頓，與系統檔案總管同步）", L"Enable context menu blacklist (synced with Windows Explorer)", L"右クリック拡張ブラックリストを有効にする（エクスプローラーと同期）"),
                                     y4, 348, cfg.lightweightContextMenu);
   y4 += lineH + spacing;
 
@@ -1839,8 +1845,10 @@ void SettingsDialog::SaveSettings(HWND hwnd) {
   cfg.showGridLines = (SendMessageW(s_hChkGridLines, BM_GETCHECK, 0, 0) == BST_CHECKED);
   cfg.showItemCheckBoxes = (SendMessageW(s_hChkItemCheckBoxes, BM_GETCHECK, 0, 0) == BST_CHECKED);
   cfg.lightweightContextMenu = (SendMessageW(s_hChkLightweightMenu, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.syncBlacklistToSystem = true;
   cfg.contextMenuBlacklist = s_tempContextMenuBlacklist;
   ShellUtils::InvalidateContextMenuHandlerCache();
+  ShellUtils::SyncSystemShellExtensionsBlocked(cfg.contextMenuBlacklist, cfg.lightweightContextMenu);
 
   // Page 6: Search & Filter
   cfg.searchSubfoldersDefault = (SendMessageW(s_hChkSearchSubfolders, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2104,6 +2112,17 @@ LRESULT CALLBACK SettingsDialog::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         std::wstring txt = FormatWhitelistButtonText(s_tempContextMenuBlacklist.size());
         SetWindowTextW(s_hBtnWhitelist, txt.c_str());
         InvalidateRect(s_hBtnWhitelist, nullptr, TRUE);
+        // Auto-enable the master switch when the user picks items to block, and apply immediately
+        if (!s_tempContextMenuBlacklist.empty() && s_hChkLightweightMenu) {
+          SendMessageW(s_hChkLightweightMenu, BM_SETCHECK, BST_CHECKED, 0);
+        }
+        bool enabled = s_hChkLightweightMenu ? (SendMessageW(s_hChkLightweightMenu, BM_GETCHECK, 0, 0) == BST_CHECKED) : true;
+        auto& cfg = Config::Get();
+        cfg.lightweightContextMenu = enabled;
+        cfg.syncBlacklistToSystem = true;
+        cfg.contextMenuBlacklist = s_tempContextMenuBlacklist;
+        cfg.Save();
+        ShellUtils::SyncSystemShellExtensionsBlocked(cfg.contextMenuBlacklist, cfg.lightweightContextMenu);
       }
       return 0;
     }

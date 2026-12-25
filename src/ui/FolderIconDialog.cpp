@@ -1379,11 +1379,14 @@ static bool GenerateFolderIcoFile(const std::wstring& outIcoPath, COLORREF baseC
     const int sizes[4] = { 16, 32, 48, 256 };
     std::vector<std::vector<BYTE>> pngFrames(4);
 
-    // Render full-detail 256x256 master once, then supersample-downsample to 16/32/48
-    // so every thematic illustration (zipper, terminal, vinyl, 3D cube, etc.) stays intact & crisp in 16px TabBar/Details!
-    Gdiplus::Bitmap masterBmp(256, 256, PixelFormat32bppARGB);
-    {
-        Gdiplus::Graphics gMaster(&masterBmp);
+    // For procedural styles, render 256x256 master once and supersample-downsample to 16/32/48
+    // so fine vector details stay crisp. For SystemNative, render each size directly from Windows'
+    // pixel-hinted native icon frame (SHIL_SMALL/LARGE/EXTRALARGE/JUMBO) so 16/32/48 match Explorer's exact size!
+    bool useNativePerSize = (style == FolderStyle::SystemNative && coverImagePath.empty());
+    std::unique_ptr<Gdiplus::Bitmap> masterBmp;
+    if (!useNativePerSize) {
+        masterBmp = std::make_unique<Gdiplus::Bitmap>(256, 256, PixelFormat32bppARGB);
+        Gdiplus::Graphics gMaster(masterBmp.get());
         gMaster.Clear(Gdiplus::Color(0, 0, 0, 0));
         DrawStyledFolder(gMaster, 0.0f, 0.0f, 256.0f, baseColor, badgeGlyph, coverImagePath, style, origIconFile, origIconIndex);
     }
@@ -1394,10 +1397,14 @@ static bool GenerateFolderIcoFile(const std::wstring& outIcoPath, COLORREF baseC
         {
             Gdiplus::Graphics g(&bmp);
             g.Clear(Gdiplus::Color(0, 0, 0, 0));
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-            g.DrawImage(&masterBmp, 0, 0, s, s);
+            if (useNativePerSize) {
+                DrawStyledFolder(g, 0.0f, 0.0f, (float)s, baseColor, badgeGlyph, coverImagePath, style, origIconFile, origIconIndex);
+            } else {
+                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                g.DrawImage(masterBmp.get(), 0, 0, s, s);
+            }
         }
 
         IStream* pStream = nullptr;
@@ -1502,11 +1509,38 @@ static void DeleteOldNeoMdieIcons(const std::wstring& folderPath) {
     }
 }
 
-static void BackupOriginalDesktopIniIcon(const std::wstring& folder) {
-    std::wstring iniPath = Util::CombinePath(folder, L"desktop.ini");
-    if (GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-    if (GetPrivateProfileIntW(L"NeoMDIE.Backup", L"HasBackup", 0, iniPath.c_str()) != 0) return;
+struct OriginalIconBackup {
+    bool valid = false;
+    std::wstring iconRes;
+    std::wstring iconFile;
+    std::wstring iconIdx;
+    DWORD origFolderAttrs = 0;
+};
 
+static OriginalIconBackup CaptureOriginalDesktopIniIcon(const std::wstring& folder) {
+    OriginalIconBackup bk;
+    bk.origFolderAttrs = GetFileAttributesW(folder.c_str());
+    std::wstring iniPath = Util::CombinePath(folder, L"desktop.ini");
+    if (GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) return bk;
+
+    // 1. Prefer an existing [NeoMDIE.Backup] if this folder was already customized by NeoMDIE
+    if (GetPrivateProfileIntW(L"NeoMDIE.Backup", L"HasBackup", 0, iniPath.c_str()) != 0) {
+        wchar_t res[MAX_PATH * 2] = { 0 };
+        wchar_t file[MAX_PATH * 2] = { 0 };
+        wchar_t idx[32] = { 0 };
+        GetPrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconResource", L"", res, MAX_PATH * 2, iniPath.c_str());
+        GetPrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconFile", L"", file, MAX_PATH * 2, iniPath.c_str());
+        GetPrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconIndex", L"", idx, 32, iniPath.c_str());
+        if (res[0] != L'\0' || file[0] != L'\0') {
+            bk.valid = true;
+            bk.iconRes = res;
+            bk.iconFile = file;
+            bk.iconIdx = idx;
+            return bk;
+        }
+    }
+
+    // 2. Otherwise snapshot current third-party icon from [.ShellClassInfo]
     wchar_t iconRes[MAX_PATH * 2] = { 0 };
     wchar_t iconFile[MAX_PATH * 2] = { 0 };
     wchar_t iconIdx[32] = { 0 };
@@ -1516,13 +1550,28 @@ static void BackupOriginalDesktopIniIcon(const std::wstring& folder) {
 
     bool hasOrigRes = (iconRes[0] != L'\0' && !IsNeoMdieIconSpec(iconRes));
     bool hasOrigFile = (iconFile[0] != L'\0' && !IsNeoMdieIconSpec(iconFile));
-    if (!hasOrigRes && !hasOrigFile) return;
+    if (!hasOrigRes && !hasOrigFile) return bk;
 
-    SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+    bk.valid = true;
+    if (hasOrigRes) bk.iconRes = iconRes;
+    if (hasOrigFile) bk.iconFile = iconFile;
+    if (iconIdx[0] != L'\0') bk.iconIdx = iconIdx;
+    return bk;
+}
+
+static void PersistOriginalDesktopIniBackup(const std::wstring& folder, const OriginalIconBackup& bk) {
+    if (!bk.valid) return;
+    std::wstring iniPath = Util::CombinePath(folder, L"desktop.ini");
+    if (GetFileAttributesW(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
     WritePrivateProfileStringW(L"NeoMDIE.Backup", L"HasBackup", L"1", iniPath.c_str());
-    if (hasOrigRes) WritePrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconResource", iconRes, iniPath.c_str());
-    if (hasOrigFile) WritePrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconFile", iconFile, iniPath.c_str());
-    if (iconIdx[0] != L'\0') WritePrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconIndex", iconIdx, iniPath.c_str());
+    WritePrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconResource", bk.iconRes.empty() ? nullptr : bk.iconRes.c_str(), iniPath.c_str());
+    WritePrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconFile", bk.iconFile.empty() ? nullptr : bk.iconFile.c_str(), iniPath.c_str());
+    WritePrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconIndex", bk.iconIdx.empty() ? nullptr : bk.iconIdx.c_str(), iniPath.c_str());
+    WritePrivateProfileStringW(L"NeoMDIE.Backup", L"OrigFolderSystem",
+                               (bk.origFolderAttrs != INVALID_FILE_ATTRIBUTES && (bk.origFolderAttrs & FILE_ATTRIBUTE_SYSTEM)) ? L"1" : L"0",
+                               iniPath.c_str());
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, iniPath.c_str());
     SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
 }
@@ -1539,8 +1588,8 @@ int ApplyCustomIconToFolders(const std::vector<std::wstring>& folderPaths,
         if (!CanCustomizeFolder(rawPath)) continue;
         std::wstring folder = Util::NormalizePath(rawPath);
 
-        // Preserve any pre-existing third-party / special folder icon in [NeoMDIE.Backup] before overwriting
-        BackupOriginalDesktopIniIcon(folder);
+        // Capture any pre-existing third-party icon (Synology Drive, Dropbox, etc.) in memory BEFORE overwriting
+        OriginalIconBackup origBackup = CaptureOriginalDesktopIniIcon(folder);
 
         std::wstring origIconFile;
         int origIconIndex = 0;
@@ -1583,6 +1632,9 @@ int ApplyCustomIconToFolders(const std::vector<std::wstring>& folderPaths,
             }
         }
 
+        // Re-persist [NeoMDIE.Backup] AFTER SHGetSetFolderCustomSettings so the Shell API can never strip it!
+        PersistOriginalDesktopIniBackup(folder, origBackup);
+
         // Pre-warm both large & small system image lists for this new .ico
         SHFILEINFOW sfiWarm = { 0 };
         SHGetFileInfoW(icoPath.c_str(), 0, &sfiWarm, sizeof(sfiWarm), SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
@@ -1622,14 +1674,7 @@ int RestoreDefaultIconForFolders(const std::vector<std::wstring>& folderPaths) {
             GetPrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconResource", L"", origRes, MAX_PATH * 2, iniPath.c_str());
             GetPrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconFile", L"", origFile, MAX_PATH * 2, iniPath.c_str());
             GetPrivateProfileStringW(L"NeoMDIE.Backup", L"OrigIconIndex", L"", origIdx, 32, iniPath.c_str());
-
-            SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
-            WritePrivateProfileStringW(L".ShellClassInfo", L"IconResource", origRes[0] ? origRes : nullptr, iniPath.c_str());
-            WritePrivateProfileStringW(L".ShellClassInfo", L"IconFile", origFile[0] ? origFile : nullptr, iniPath.c_str());
-            WritePrivateProfileStringW(L".ShellClassInfo", L"IconIndex", origIdx[0] ? origIdx : nullptr, iniPath.c_str());
-            WritePrivateProfileStringW(L"NeoMDIE.Backup", nullptr, nullptr, iniPath.c_str()); // Delete backup section
-            WritePrivateProfileStringW(nullptr, nullptr, nullptr, iniPath.c_str());
-            SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+            bool origWasSystem = (GetPrivateProfileIntW(L"NeoMDIE.Backup", L"OrigFolderSystem", 0, iniPath.c_str()) != 0);
 
             std::wstring parsedFile;
             int parsedIdx = 0;
@@ -1647,6 +1692,22 @@ int RestoreDefaultIconForFolders(const std::vector<std::wstring>& folderPaths) {
                 fcs.pszIconFile = fileBuf.data();
                 fcs.iIconIndex = parsedIdx;
                 SHGetSetFolderCustomSettings(&fcs, folder.c_str(), FCS_FORCEWRITE);
+            }
+
+            // Re-apply the exact original desktop.ini fields verbatim and remove [NeoMDIE.Backup]
+            SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+            WritePrivateProfileStringW(L".ShellClassInfo", L"IconResource", origRes[0] ? origRes : nullptr, iniPath.c_str());
+            WritePrivateProfileStringW(L".ShellClassInfo", L"IconFile", origFile[0] ? origFile : nullptr, iniPath.c_str());
+            WritePrivateProfileStringW(L".ShellClassInfo", L"IconIndex", origIdx[0] ? origIdx : nullptr, iniPath.c_str());
+            WritePrivateProfileStringW(L"NeoMDIE.Backup", nullptr, nullptr, iniPath.c_str()); // Delete backup section
+            WritePrivateProfileStringW(nullptr, nullptr, nullptr, iniPath.c_str());
+            SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+
+            DWORD folderAttr = GetFileAttributesW(folder.c_str());
+            if (folderAttr != INVALID_FILE_ATTRIBUTES) {
+                DWORD newAttr = folderAttr | FILE_ATTRIBUTE_READONLY;
+                if (origWasSystem) newAttr |= FILE_ATTRIBUTE_SYSTEM;
+                SetFileAttributesW(folder.c_str(), newAttr);
             }
         } else {
             // Normal folder: clear custom icon via official Shell API and remove desktop.ini if empty

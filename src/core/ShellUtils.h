@@ -141,6 +141,7 @@ namespace ShellUtils {
     };
     std::vector<ShellContextMenuHandlerInfo> EnumerateInstalledContextMenuHandlers();
     void InvalidateContextMenuHandlerCache();
+    bool SyncSystemShellExtensionsBlocked(const std::vector<std::wstring>& blacklistIds, bool enable);
 
     bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT ptScreen, std::function<void(int neoCmd, const std::wstring& path)> onCustomCommand = nullptr);
     bool ShowBackgroundContextMenu(HWND hwnd, const std::wstring& currentDir, POINT ptScreen, int currentViewMode = 0, int currentSortCol = 0, bool sortAsc = true, bool foldersFirst = true, std::function<void(int neoCmd, const std::wstring& currentDir)> onCustomCommand = nullptr);
