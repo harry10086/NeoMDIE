@@ -66,6 +66,7 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+tests/bin/
 
 # NeoMDIE runtime & intermediates
 bin/*.ini

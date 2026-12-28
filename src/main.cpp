@@ -117,27 +117,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         folderArg = L"\\\\wsl.localhost";
     }
 
-    // 4. Single Instance / Explorer Replace Check & IPC
-    HANDLE hMutex = nullptr;
-    if (cfg.singleInstance || ShellUtils::IsExplorerReplaced()) {
-        hMutex = CreateMutexW(nullptr, FALSE, L"Local\\NeoMDIE_SingleInstance_Mutex");
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            HWND hExisting = FindWindowW(L"NeoMDIE_MainWindow", nullptr);
-            if (hExisting) {
-                if (!folderArg.empty()) {
-                    COPYDATASTRUCT cds;
-                    cds.dwData = 1;
-                    cds.cbData = (DWORD)((folderArg.length() + 1) * sizeof(wchar_t));
-                    cds.lpData = (PVOID)folderArg.c_str();
-                    SendMessageW(hExisting, WM_COPYDATA, 0, (LPARAM)&cds);
-                } else {
-                    SendMessageW(hExisting, WM_ACTIVATE_INSTANCE, 0, 0);
-                }
-                SetForegroundWindow(hExisting);
-                if (hMutex) CloseHandle(hMutex);
-                OleUninitialize();
-                return 0;
+    // 4. Fixed Single Instance Check & IPC (prevents INI/hotkey/tray/updater conflicts)
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\NeoMDIE_SingleInstance_Mutex");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND hExisting = FindWindowW(L"NeoMDIE_MainWindow", nullptr);
+        if (hExisting) {
+            if (!folderArg.empty()) {
+                COPYDATASTRUCT cds;
+                cds.dwData = 1;
+                cds.cbData = (DWORD)((folderArg.length() + 1) * sizeof(wchar_t));
+                cds.lpData = (PVOID)folderArg.c_str();
+                SendMessageW(hExisting, WM_COPYDATA, 0, (LPARAM)&cds);
+            } else {
+                SendMessageW(hExisting, WM_ACTIVATE_INSTANCE, 0, 0);
             }
+            SetForegroundWindow(hExisting);
+            if (hMutex) CloseHandle(hMutex);
+            OleUninitialize();
+            return 0;
         }
     }
 

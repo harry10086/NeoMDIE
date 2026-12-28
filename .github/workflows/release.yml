@@ -35,6 +35,11 @@ jobs:
         run: |
           build.bat release
 
+      - name: Run Core Tests
+        shell: cmd
+        run: |
+          tests\run_tests.bat
+
       - name: Prepare Release Package & Extract Changelog
         id: pkg
         shell: pwsh

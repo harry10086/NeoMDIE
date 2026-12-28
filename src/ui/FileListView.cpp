@@ -23,6 +23,7 @@ namespace {
 class SharedThumbnailCache {
 public:
     static constexpr size_t kMaxThumbEntries = 400;
+    static constexpr size_t kMaxThumbBytes = 48ULL * 1024 * 1024; // 48 MB memory budget across all tabs/panes
     static constexpr size_t kMaxDimEntries = 600;
 
     static SharedThumbnailCache& Get() {
@@ -30,12 +31,23 @@ public:
         return instance;
     }
 
-    std::shared_ptr<FileListView::SharedThumbBitmap> GetThumb(const std::wstring& path, FILETIME modTime) {
+    static size_t ComputeBitmapBytes(HBITMAP hbmp) {
+        if (!hbmp) return 0;
+        BITMAP bm = { 0 };
+        if (GetObjectW(hbmp, sizeof(bm), &bm) == sizeof(bm) && bm.bmHeight > 0 && bm.bmWidthBytes > 0) {
+            return (size_t)bm.bmWidthBytes * (size_t)bm.bmHeight;
+        }
+        return 256ULL * 256ULL * 4ULL;
+    }
+
+    std::shared_ptr<FileListView::SharedThumbBitmap> GetThumb(const std::wstring& path, FILETIME modTime, uint64_t fileSize) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_thumbMap.find(path);
         if (it == m_thumbMap.end()) return nullptr;
         if (it->second.modTime.dwLowDateTime != modTime.dwLowDateTime ||
-            it->second.modTime.dwHighDateTime != modTime.dwHighDateTime) {
+            it->second.modTime.dwHighDateTime != modTime.dwHighDateTime ||
+            it->second.fileSize != fileSize) {
+            m_totalThumbBytes = (m_totalThumbBytes >= it->second.bytes) ? (m_totalThumbBytes - it->second.bytes) : 0;
             m_thumbLru.erase(it->second.lruIt);
             m_thumbMap.erase(it);
             return nullptr;
@@ -44,29 +56,40 @@ public:
         return it->second.bmp;
     }
 
-    bool HasThumb(const std::wstring& path, FILETIME modTime) {
+    bool HasThumb(const std::wstring& path, FILETIME modTime, uint64_t fileSize) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_thumbMap.find(path);
         if (it == m_thumbMap.end()) return false;
         return (it->second.modTime.dwLowDateTime == modTime.dwLowDateTime &&
-                it->second.modTime.dwHighDateTime == modTime.dwHighDateTime);
+                it->second.modTime.dwHighDateTime == modTime.dwHighDateTime &&
+                it->second.fileSize == fileSize);
     }
 
-    void PutThumb(const std::wstring& path, FILETIME modTime, std::shared_ptr<FileListView::SharedThumbBitmap> bmp) {
+    void PutThumb(const std::wstring& path, FILETIME modTime, uint64_t fileSize, std::shared_ptr<FileListView::SharedThumbBitmap> bmp) {
         if (!bmp || !bmp->hbmp) return;
+        size_t bytes = ComputeBitmapBytes(bmp->hbmp);
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_thumbMap.find(path);
         if (it != m_thumbMap.end()) {
+            m_totalThumbBytes = (m_totalThumbBytes >= it->second.bytes) ? (m_totalThumbBytes - it->second.bytes) : 0;
             it->second.bmp = std::move(bmp);
             it->second.modTime = modTime;
+            it->second.fileSize = fileSize;
+            it->second.bytes = bytes;
+            m_totalThumbBytes += bytes;
             m_thumbLru.splice(m_thumbLru.begin(), m_thumbLru, it->second.lruIt);
-            return;
+        } else {
+            m_thumbLru.push_front(path);
+            m_thumbMap[path] = { std::move(bmp), modTime, fileSize, bytes, m_thumbLru.begin() };
+            m_totalThumbBytes += bytes;
         }
-        m_thumbLru.push_front(path);
-        m_thumbMap[path] = { std::move(bmp), modTime, m_thumbLru.begin() };
-        while (m_thumbMap.size() > kMaxThumbEntries && !m_thumbLru.empty()) {
+        while ((m_thumbMap.size() > kMaxThumbEntries || m_totalThumbBytes > kMaxThumbBytes) && !m_thumbLru.empty()) {
             const std::wstring& oldestKey = m_thumbLru.back();
-            m_thumbMap.erase(oldestKey);
+            auto oldIt = m_thumbMap.find(oldestKey);
+            if (oldIt != m_thumbMap.end()) {
+                m_totalThumbBytes = (m_totalThumbBytes >= oldIt->second.bytes) ? (m_totalThumbBytes - oldIt->second.bytes) : 0;
+                m_thumbMap.erase(oldIt);
+            }
             m_thumbLru.pop_back();
         }
     }
@@ -101,6 +124,8 @@ private:
     struct ThumbNode {
         std::shared_ptr<FileListView::SharedThumbBitmap> bmp;
         FILETIME modTime{ 0, 0 };
+        uint64_t fileSize = 0;
+        size_t bytes = 0;
         std::list<std::wstring>::iterator lruIt;
     };
     struct DimNode {
@@ -109,6 +134,7 @@ private:
     };
 
     std::mutex m_mutex;
+    size_t m_totalThumbBytes = 0;
     std::list<std::wstring> m_thumbLru;
     std::unordered_map<std::wstring, ThumbNode> m_thumbMap;
     std::list<std::wstring> m_dimLru;
@@ -227,6 +253,86 @@ static void DrawSmoothCheckmark(HDC hdc, const RECT& rcBox, HWND hwnd) {
 
     SelectObject(hdc, oldFont);
     DeleteObject(hFont);
+}
+
+static void DrawItemCheckBox(HDC hdc, const RECT& rcBox, bool isChecked, HWND hwnd) {
+    int rad = Theme::Get().Scale(3, hwnd);
+    bool isDark = Theme::Get().IsDarkMode();
+    COLORREF boxBg = isChecked ? Theme::Get().ClrAccent() : (isDark ? RGB(45, 45, 45) : RGB(255, 255, 255));
+    COLORREF boxBorder = isChecked ? Theme::Get().ClrAccent() : (isDark ? RGB(130, 130, 130) : RGB(150, 150, 150));
+
+    HBRUSH hbrBox = CreateSolidBrush(boxBg);
+    HPEN hpenBox = CreatePen(PS_SOLID, 1, boxBorder);
+    HGDIOBJ oldBrush = SelectObject(hdc, hbrBox);
+    HGDIOBJ oldPen = SelectObject(hdc, hpenBox);
+    RoundRect(hdc, rcBox.left, rcBox.top, rcBox.right, rcBox.bottom, rad, rad);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hbrBox);
+    DeleteObject(hpenBox);
+
+    if (isChecked) {
+        DrawSmoothCheckmark(hdc, rcBox, hwnd);
+    }
+}
+
+static RECT GetIconViewCheckBoxRect(const RECT& rcCell, HWND hwnd) {
+    int boxSize = Theme::Get().Scale(15, hwnd);
+    int pad = Theme::Get().Scale(6, hwnd);
+    return { rcCell.left + pad, rcCell.top + pad, rcCell.left + pad + boxSize, rcCell.top + pad + boxSize };
+}
+
+struct ContentViewLayout {
+    bool showChk = false;
+    RECT rcChk = { 0 };
+    int iconSize = 32;
+    int iconX = 0;
+    int col1Left = 0;
+    int col1Right = 0;
+    int col2Left = 0;
+    int col2Right = 0;
+    int col3Left = 0;
+    int col3Right = 0;
+    int dateLeft = 0;
+    int dateRight = 0;
+};
+
+static ContentViewLayout ComputeContentViewLayout(HWND hwnd, const RECT& rcItem, bool hasCol2) {
+    ContentViewLayout l;
+    l.showChk = Config::Get().showItemCheckBoxes;
+    l.iconSize = Theme::Get().Scale(32, hwnd);
+    int pad = Theme::Get().Scale(12, hwnd);
+    if (l.showChk) {
+        int boxSize = Theme::Get().Scale(14, hwnd);
+        int chkX = rcItem.left + Theme::Get().Scale(10, hwnd);
+        int chkY = rcItem.top + (rcItem.bottom - rcItem.top - boxSize) / 2;
+        l.rcChk = { chkX, chkY, chkX + boxSize, chkY + boxSize };
+        l.iconX = l.rcChk.right + Theme::Get().Scale(10, hwnd);
+    } else {
+        l.iconX = rcItem.left + Theme::Get().Scale(12, hwnd);
+    }
+    l.col1Left = l.iconX + l.iconSize + pad;
+
+    int colGap = Theme::Get().Scale(16, hwnd);
+    int rightPad = Theme::Get().Scale(16, hwnd);
+    int availW = (std::max)(Theme::Get().Scale(260, hwnd), (int)(rcItem.right - l.col1Left - rightPad));
+
+    // Compact, balanced columns: cap Col 1 & Col 2 so filenames and modified dates
+    // stay comfortably close even on wide / maximized monitors.
+    int col1W = std::clamp(availW * 38 / 100, Theme::Get().Scale(140, hwnd), Theme::Get().Scale(300, hwnd));
+    int col2W = std::clamp(availW * 24 / 100, Theme::Get().Scale(120, hwnd), Theme::Get().Scale(195, hwnd));
+
+    l.col1Right = l.col1Left + col1W;
+    l.col2Left = l.col1Right + colGap;
+    l.col2Right = l.col2Left + col2W;
+    l.col3Left = l.col2Right + colGap;
+    l.col3Right = rcItem.right - rightPad;
+
+    // When a directory contains ONLY folders (Col 2 is empty on every row),
+    // place the date column right next to the filename column with no blank gap!
+    l.dateLeft = hasCol2 ? l.col3Left : l.col2Left;
+    l.dateRight = l.col3Right;
+    return l;
 }
 
 FileListView::FileListView() {
@@ -1386,11 +1492,21 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
         m_watcher.Watch(normalized, m_hwnd, WM_NOTIFY_DIR_CHANGED);
 
         if (m_calcFolderSize && normalized != L"此电脑" && normalized != L"This PC") {
-            for (const auto& item : m_allItems) {
+            bool anyCached = false;
+            for (auto& item : m_allItems) {
                 if (item.isFolder && !item.isDrive) {
-                    m_calcSize.RequestFolderSize(item.fullPath, m_hwnd, WM_NOTIFY_FOLDER_SIZE);
+                    uint64_t cachedSz = 0;
+                    if (FolderSizeCalculator::TryGetCachedSize(item.fullPath, item.modifiedTime, cachedSz)) {
+                        item.size = cachedSz;
+                        item.isSizeCalculated = true;
+                        item.cachedSizeValid = false;
+                        anyCached = true;
+                    } else {
+                        m_calcSize.RequestFolderSize(item.fullPath, m_hwnd, WM_NOTIFY_FOLDER_SIZE, item.modifiedTime);
+                    }
                 }
             }
+            if (anyCached) NotifyStatus();
         }
     }
 
@@ -1405,6 +1521,26 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
 
 void FileListView::Refresh() {
     PaneViewState savedState = GetViewState();
+    std::vector<std::wstring> savedSelectedPaths;
+    std::wstring savedFocusedPath;
+    if (m_pendingSelectPath.empty()) {
+        int sel = -1;
+        while ((sel = ListView_GetNextItem(m_hwnd, sel, LVNI_SELECTED)) != -1) {
+            if (sel >= 0 && sel < (int)m_filteredIndices.size()) {
+                int idx = m_filteredIndices[sel];
+                if (idx >= 0 && idx < (int)m_allItems.size()) {
+                    savedSelectedPaths.push_back(m_allItems[idx].fullPath);
+                }
+            }
+        }
+        int foc = ListView_GetNextItem(m_hwnd, -1, LVNI_FOCUSED);
+        if (foc >= 0 && foc < (int)m_filteredIndices.size()) {
+            int idx = m_filteredIndices[foc];
+            if (idx >= 0 && idx < (int)m_allItems.size()) {
+                savedFocusedPath = m_allItems[idx].fullPath;
+            }
+        }
+    }
     CancelSearch();
     m_calcSize.CancelAll();
     CancelCustomIconLoader();
@@ -1444,7 +1580,9 @@ void FileListView::Refresh() {
             std::vector<NeoShellItem> items;
             bool ok = ShellUtils::EnumerateDirectory(path, showHidden, items, hideDot);
             auto* pRes = new AsyncNavResult{ gen, path, ok, std::move(items) };
-            PostMessageW(hwnd, WM_ASYNC_NAV_COMPLETE, 0, (LPARAM)pRes);
+            if (!PostMessageW(hwnd, WM_ASYNC_NAV_COMPLETE, 0, (LPARAM)pRes)) {
+                delete pRes;
+            }
             if (SUCCEEDED(hrCom)) {
                 CoUninitialize();
             }
@@ -1485,9 +1623,29 @@ void FileListView::Refresh() {
         doPendingRename = m_pendingRenameAfterSelect;
         m_pendingRenameAfterSelect = false;
         SelectItemByPath(target);
+    } else if (!savedSelectedPaths.empty() || !savedFocusedPath.empty()) {
+        for (int row = 0; row < (int)m_filteredIndices.size(); ++row) {
+            int idx = m_filteredIndices[row];
+            if (idx < 0 || idx >= (int)m_allItems.size()) continue;
+            const std::wstring& fp = m_allItems[idx].fullPath;
+            UINT state = 0;
+            for (const auto& sp : savedSelectedPaths) {
+                if (_wcsicmp(fp.c_str(), sp.c_str()) == 0) {
+                    state |= LVIS_SELECTED;
+                    break;
+                }
+            }
+            if (!savedFocusedPath.empty() && _wcsicmp(fp.c_str(), savedFocusedPath.c_str()) == 0) {
+                state |= LVIS_FOCUSED;
+            }
+            if (state != 0) {
+                ListView_SetItemState(m_hwnd, row, state, LVIS_SELECTED | LVIS_FOCUSED);
+            }
+        }
     }
     SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(m_hwnd, nullptr, FALSE);
+    NotifyStatus();
     if (doPendingRename) {
         StartRename();
     }
@@ -1495,11 +1653,21 @@ void FileListView::Refresh() {
     m_watcher.Watch(m_currentPath, m_hwnd, WM_NOTIFY_DIR_CHANGED);
 
     if (m_calcFolderSize && m_currentPath != L"此电脑" && m_currentPath != L"This PC" && m_currentPath != L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
-        for (const auto& item : m_allItems) {
+        bool anyCached = false;
+        for (auto& item : m_allItems) {
             if (item.isFolder && !item.isDrive) {
-                m_calcSize.RequestFolderSize(item.fullPath, m_hwnd, WM_NOTIFY_FOLDER_SIZE);
+                uint64_t cachedSz = 0;
+                if (FolderSizeCalculator::TryGetCachedSize(item.fullPath, item.modifiedTime, cachedSz)) {
+                    item.size = cachedSz;
+                    item.isSizeCalculated = true;
+                    item.cachedSizeValid = false;
+                    anyCached = true;
+                } else {
+                    m_calcSize.RequestFolderSize(item.fullPath, m_hwnd, WM_NOTIFY_FOLDER_SIZE, item.modifiedTime);
+                }
             }
         }
+        if (anyCached) NotifyStatus();
     }
 
     StartCustomIconLoader();
@@ -1677,10 +1845,14 @@ void FileListView::SearchRecursive(const std::wstring& rootDir, const std::wstri
 
 void FileListView::ApplyFilter() {
     m_filteredIndices.clear();
+    m_contentHasCol2 = false;
     uint64_t totalSize = 0;
 
     for (size_t i = 0; i < m_allItems.size(); ++i) {
         if (m_allItems[i].MatchesFilter(m_filterQuery)) {
+            if (!m_allItems[i].isFolder || m_allItems[i].isDrive) {
+                m_contentHasCol2 = true;
+            }
             m_filteredIndices.push_back((int)i);
             totalSize += m_allItems[i].size;
         }
@@ -2378,6 +2550,7 @@ void FileListView::StartRename() {
     int selected = ListView_GetNextItem(m_hwnd, -1, LVNI_SELECTED);
     if (selected != -1) {
         m_preventRenameOnActivate = false;
+        m_lastDoubleClickTick = 0;
         KillRenameTimer();
         SetFocus(m_hwnd);
         ListView_EditLabel(m_hwnd, selected);
@@ -2504,23 +2677,31 @@ void FileListView::UpdateLayout(int x, int y, int width, int height) {
     m_layoutH = height;
     if (m_hwnd) {
         int topPad = (m_viewMode == 5) ? Theme::Get().Scale(8, m_hwnd) : 0;
+        int leftPad = (m_viewMode == 5) ? Theme::Get().Scale(8, m_hwnd) : 0;
+        int targetX = x + leftPad;
         int targetY = y + topPad;
+        int targetW = (std::max)(0, width - leftPad);
         int targetH = (std::max)(0, height - topPad);
         RECT rcCur = { 0 };
         if (GetWindowRect(m_hwnd, &rcCur)) {
             HWND hParent = GetParent(m_hwnd);
             if (hParent) MapWindowPoints(nullptr, hParent, (LPPOINT)&rcCur, 2);
-            if (rcCur.left == x && rcCur.top == targetY &&
-                (rcCur.right - rcCur.left) == width && (rcCur.bottom - rcCur.top) == targetH) {
+            if (rcCur.left == targetX && rcCur.top == targetY &&
+                (rcCur.right - rcCur.left) == targetW && (rcCur.bottom - rcCur.top) == targetH) {
                 return;
             }
         }
-        MoveWindow(m_hwnd, x, targetY, width, targetH, TRUE);
-        FitColumnsToWidth(width);
+        MoveWindow(m_hwnd, targetX, targetY, targetW, targetH, TRUE);
+        FitColumnsToWidth(targetW);
     }
 }
 
 void FileListView::OnItemDoubleClicked(int itemIndex) {
+    KillRenameTimer();
+    m_lastDoubleClickTick = GetTickCount64();
+    if (m_hwnd && ListView_GetEditControl(m_hwnd) != nullptr) {
+        ListView_CancelEditLabel(m_hwnd);
+    }
     if (itemIndex < 0 || itemIndex >= (int)m_filteredIndices.size()) return;
     int idx = m_filteredIndices[itemIndex];
     const auto& item = m_allItems[idx];
@@ -3048,8 +3229,8 @@ void FileListView::ClearThumbnails() {
     CancelThumbnailLoader();
 }
 
-std::shared_ptr<FileListView::SharedThumbBitmap> FileListView::GetThumbnail(const std::wstring& path, FILETIME modTime) {
-    return SharedThumbnailCache::Get().GetThumb(path, modTime);
+std::shared_ptr<FileListView::SharedThumbBitmap> FileListView::GetThumbnail(const std::wstring& path, FILETIME modTime, uint64_t fileSize) {
+    return SharedThumbnailCache::Get().GetThumb(path, modTime, fileSize);
 }
 
 std::wstring FileListView::GetDimensions(const std::wstring& path) {
@@ -3072,6 +3253,7 @@ void FileListView::StartThumbnailLoader() {
     struct ThumbTask {
         std::wstring fullPath;
         FILETIME modTime;
+        uint64_t fileSize;
         bool isFolder;
     };
     std::vector<ThumbTask> tasks;
@@ -3090,11 +3272,11 @@ void FileListView::StartThumbnailLoader() {
         if (item.isDrive || item.isFolder) return; // Folders must always use system folder icons
         if (ShellUtils::IsVirtualShellPath(item.fullPath)) return;
         if (!ShellUtils::CanHaveThumbnail(item.ext)) return;
-        if (cache.HasThumb(item.fullPath, item.modifiedTime) &&
+        if (cache.HasThumb(item.fullPath, item.modifiedTime, item.size) &&
             (!isContentView || !cache.GetDim(item.fullPath).empty())) {
             return;
         }
-        tasks.push_back({ item.fullPath, item.modifiedTime, false });
+        tasks.push_back({ item.fullPath, item.modifiedTime, item.size, false });
     };
 
     // Tier 1: visible rows first (instant first-screen thumbnails)
@@ -3124,14 +3306,14 @@ void FileListView::StartThumbnailLoader() {
                 return;
             }
 
-            if (!sharedCache.HasThumb(tasks[i].fullPath, tasks[i].modTime)) {
+            if (!sharedCache.HasThumb(tasks[i].fullPath, tasks[i].modTime, tasks[i].fileSize)) {
                 HBITMAP hbmp = ShellUtils::GetThumbnail(tasks[i].fullPath, targetSize);
                 if (hbmp) {
                     bool hasAlpha = DetectBitmapHasAlpha(hbmp);
                     auto sharedBmp = std::make_shared<SharedThumbBitmap>();
                     sharedBmp->hbmp = hbmp;
                     sharedBmp->hasAlpha = hasAlpha;
-                    sharedCache.PutThumb(tasks[i].fullPath, tasks[i].modTime, std::move(sharedBmp));
+                    sharedCache.PutThumb(tasks[i].fullPath, tasks[i].modTime, tasks[i].fileSize, std::move(sharedBmp));
                     updatedAny = true;
                 }
             }
@@ -3317,6 +3499,16 @@ int FileListView::HitTestItem(int x, int y) {
             if (rcB.top > rcClient.bottom) break;
             if (y >= rcB.top && y < rcB.top + spY &&
                 x >= rcB.left && x < rcB.left + spX) {
+                if (Config::Get().showItemCheckBoxes) {
+                    RECT rcCell = { rcB.left, rcB.top, rcB.left + spX, rcB.top + spY };
+                    RECT rcChk = GetIconViewCheckBoxRect(rcCell, m_hwnd);
+                    int hitPad = Theme::Get().Scale(4, m_hwnd);
+                    InflateRect(&rcChk, hitPad, hitPad);
+                    POINT pt = { x, y };
+                    if (PtInRect(&rcChk, pt)) {
+                        return i;
+                    }
+                }
                 // (x, y) is inside cell i's tile. Check if it hit the actual icon or label card.
                 int iconDim = (m_viewMode == 1) ? Theme::Get().Scale(256, m_hwnd)
                             : ((m_viewMode == 2) ? Theme::Get().Scale(96, m_hwnd)
@@ -3532,6 +3724,31 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
             }
 
             SetFocus(hwnd);
+            if (Config::Get().showItemCheckBoxes) {
+                RECT rcB = { 0 };
+                DWORD sp = (DWORD)SendMessageW(hwnd, LVM_GETITEMSPACING, FALSE, 0);
+                int spX = LOWORD(sp), spY = HIWORD(sp);
+                if (spX > 0 && spY > 0 && ListView_GetItemRect(hwnd, hit, &rcB, LVIR_BOUNDS)) {
+                    RECT rcCell = { rcB.left, rcB.top, rcB.left + spX, rcB.top + spY };
+                    RECT rcChk = GetIconViewCheckBoxRect(rcCell, hwnd);
+                    int hitPad = Theme::Get().Scale(4, hwnd);
+                    InflateRect(&rcChk, hitPad, hitPad);
+                    POINT pt = { x, y };
+                    if (PtInRect(&rcChk, pt)) {
+                        bool isSel = (ListView_GetItemState(hwnd, hit, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                        ListView_SetItemState(hwnd, hit, isSel ? 0 : LVIS_SELECTED, LVIS_SELECTED);
+                        ListView_SetItemState(hwnd, hit, LVIS_FOCUSED, LVIS_FOCUSED);
+                        pThis->InvalidateItemCell(hit);
+                        pThis->NotifyStatus();
+                        pThis->UpdateHeaderCheckBox();
+                        if (pThis->onSelectionChanged && hit < (int)pThis->m_filteredIndices.size()) {
+                            int idx = pThis->m_filteredIndices[hit];
+                            pThis->onSelectionChanged(pThis->m_allItems[idx].fullPath);
+                        }
+                        return 0;
+                    }
+                }
+            }
             bool ctrl = (GetKeyState(VK_CONTROL) < 0);
             bool shift = (GetKeyState(VK_SHIFT) < 0);
 
@@ -3622,17 +3839,13 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     int idx = pThis->m_filteredIndices[itemHit];
                     if (idx >= 0 && idx < (int)pThis->m_allItems.size()) {
                         const auto& item = pThis->m_allItems[idx];
-                        int itemW = rcItem.right - rcItem.left;
-                        int iconX = rcItem.left + Theme::Get().Scale(16, hwnd);
-                        int col1Left = iconX + Theme::Get().Scale(32 + 12, hwnd);
-                        int col2Left = rcItem.left + itemW * 40 / 100;
-                        if (col2Left < col1Left + Theme::Get().Scale(140, hwnd)) {
-                            col2Left = col1Left + Theme::Get().Scale(140, hwnd);
+                        ContentViewLayout cvl = ComputeContentViewLayout(hwnd, rcItem, pThis->m_contentHasCol2);
+                        if (cvl.showChk && px >= rcItem.left && px <= cvl.rcChk.right + Theme::Get().Scale(6, hwnd)) {
+                            return false;
                         }
-                        int col3Left = rcItem.left + itemW * 75 / 100;
-                        if (col3Left < col2Left + Theme::Get().Scale(160, hwnd)) {
-                            col3Left = col2Left + Theme::Get().Scale(160, hwnd);
-                        }
+                        int col1Left = cvl.col1Left;
+                        int col2Left = cvl.col2Left;
+                        int dateLeft = cvl.dateLeft;
 
                         HDC hdc = GetDC(hwnd);
                         HGDIOBJ oldFont = SelectObject(hdc, pThis->m_hFontText);
@@ -3659,16 +3872,16 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                         SelectObject(hdc, oldFont);
                         ReleaseDC(hwnd, hdc);
 
-                        int col1TextRight = col1Left + szName.cx;
-                        int col2TextRight = col2Left + szCol2.cx;
-                        int col3TextRight = col3Left + szCol3.cx;
+                        int col1TextRight = (std::min)(col1Left + (int)szName.cx, cvl.col1Right);
+                        int col2TextRight = (std::min)(col2Left + (int)szCol2.cx, cvl.col2Right);
+                        int col3TextRight = dateLeft + szCol3.cx;
 
                         if (px > col3TextRight + Theme::Get().Scale(16, hwnd)) return true;
                         if (item.isFolder) {
-                            if (px > col1TextRight + Theme::Get().Scale(16, hwnd) && px < col3Left) return true;
+                            if (px > col1TextRight + Theme::Get().Scale(16, hwnd) && px < dateLeft) return true;
                         } else {
                             if (px > col1TextRight + Theme::Get().Scale(16, hwnd) && px < col2Left) return true;
-                            if (px > col2TextRight + Theme::Get().Scale(16, hwnd) && px < col3Left) return true;
+                            if (px > col2TextRight + Theme::Get().Scale(16, hwnd) && px < dateLeft) return true;
                         }
                         return false;
                     }
@@ -3701,6 +3914,27 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
             }
             SetFocus(hwnd);
             return 0;
+        }
+
+        if (Config::Get().showItemCheckBoxes && pThis && pThis->m_viewMode == 7 && hit >= 0) {
+            RECT rcItem = { 0 };
+            if (ListView_GetItemRect(hwnd, hit, &rcItem, LVIR_BOUNDS)) {
+                ContentViewLayout cvl = ComputeContentViewLayout(hwnd, rcItem, pThis->m_contentHasCol2);
+                if (x >= rcItem.left && x <= cvl.rcChk.right + Theme::Get().Scale(6, hwnd)) {
+                    SetFocus(hwnd);
+                    bool isSel = (ListView_GetItemState(hwnd, hit, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                    ListView_SetItemState(hwnd, hit, isSel ? 0 : LVIS_SELECTED, LVIS_SELECTED);
+                    ListView_SetItemState(hwnd, hit, LVIS_FOCUSED, LVIS_FOCUSED);
+                    ListView_RedrawItems(hwnd, hit, hit);
+                    pThis->NotifyStatus();
+                    pThis->UpdateHeaderCheckBox();
+                    if (pThis->onSelectionChanged && hit < (int)pThis->m_filteredIndices.size()) {
+                        int idx = pThis->m_filteredIndices[hit];
+                        pThis->onSelectionChanged(pThis->m_allItems[idx].fullPath);
+                    }
+                    return 0;
+                }
+            }
         }
 
         if (Config::Get().showItemCheckBoxes && (lvhti.flags & LVHT_ONITEMSTATEICON) && hit >= 0) {
@@ -3783,17 +4017,13 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     int idx = pThis->m_filteredIndices[itemHit];
                     if (idx >= 0 && idx < (int)pThis->m_allItems.size()) {
                         const auto& item = pThis->m_allItems[idx];
-                        int itemW = rcItem.right - rcItem.left;
-                        int iconX = rcItem.left + Theme::Get().Scale(16, hwnd);
-                        int col1Left = iconX + Theme::Get().Scale(32 + 12, hwnd);
-                        int col2Left = rcItem.left + itemW * 40 / 100;
-                        if (col2Left < col1Left + Theme::Get().Scale(140, hwnd)) {
-                            col2Left = col1Left + Theme::Get().Scale(140, hwnd);
+                        ContentViewLayout cvl = ComputeContentViewLayout(hwnd, rcItem, pThis->m_contentHasCol2);
+                        if (cvl.showChk && px >= rcItem.left && px <= cvl.rcChk.right + Theme::Get().Scale(6, hwnd)) {
+                            return false;
                         }
-                        int col3Left = rcItem.left + itemW * 75 / 100;
-                        if (col3Left < col2Left + Theme::Get().Scale(160, hwnd)) {
-                            col3Left = col2Left + Theme::Get().Scale(160, hwnd);
-                        }
+                        int col1Left = cvl.col1Left;
+                        int col2Left = cvl.col2Left;
+                        int dateLeft = cvl.dateLeft;
 
                         HDC hdc = GetDC(hwnd);
                         HGDIOBJ oldFont = SelectObject(hdc, pThis->m_hFontText);
@@ -3820,16 +4050,16 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                         SelectObject(hdc, oldFont);
                         ReleaseDC(hwnd, hdc);
 
-                        int col1TextRight = col1Left + szName.cx;
-                        int col2TextRight = col2Left + szCol2.cx;
-                        int col3TextRight = col3Left + szCol3.cx;
+                        int col1TextRight = (std::min)(col1Left + (int)szName.cx, cvl.col1Right);
+                        int col2TextRight = (std::min)(col2Left + (int)szCol2.cx, cvl.col2Right);
+                        int col3TextRight = dateLeft + szCol3.cx;
 
                         if (px > col3TextRight + Theme::Get().Scale(16, hwnd)) return true;
                         if (item.isFolder) {
-                            if (px > col1TextRight + Theme::Get().Scale(16, hwnd) && px < col3Left) return true;
+                            if (px > col1TextRight + Theme::Get().Scale(16, hwnd) && px < dateLeft) return true;
                         } else {
                             if (px > col1TextRight + Theme::Get().Scale(16, hwnd) && px < col2Left) return true;
-                            if (px > col2TextRight + Theme::Get().Scale(16, hwnd) && px < col3Left) return true;
+                            if (px > col2TextRight + Theme::Get().Scale(16, hwnd) && px < dateLeft) return true;
                         }
                         return false;
                     }
@@ -4252,6 +4482,7 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                 pThis->m_allItems.reserve(startIdx + pBatch->size());
                 pThis->m_filteredIndices.reserve(pThis->m_filteredIndices.size() + pBatch->size());
                 for (auto& item : *pBatch) {
+                    if (!item.isFolder || item.isDrive) pThis->m_contentHasCol2 = true;
                     pThis->m_allItems.push_back(std::move(item));
                     pThis->m_filteredIndices.push_back((int)startIdx++);
                 }
@@ -4307,11 +4538,21 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     pThis->NotifyStatus();
                     pThis->m_watcher.Watch(pThis->m_currentPath, pThis->m_hwnd, WM_NOTIFY_DIR_CHANGED);
                     if (pThis->m_calcFolderSize && pThis->m_currentPath != L"此电脑" && pThis->m_currentPath != L"This PC") {
-                        for (const auto& item : pThis->m_allItems) {
+                        bool anyCached = false;
+                        for (auto& item : pThis->m_allItems) {
                             if (item.isFolder && !item.isDrive) {
-                                pThis->m_calcSize.RequestFolderSize(item.fullPath, pThis->m_hwnd, WM_NOTIFY_FOLDER_SIZE);
+                                uint64_t cachedSz = 0;
+                                if (FolderSizeCalculator::TryGetCachedSize(item.fullPath, item.modifiedTime, cachedSz)) {
+                                    item.size = cachedSz;
+                                    item.isSizeCalculated = true;
+                                    item.cachedSizeValid = false;
+                                    anyCached = true;
+                                } else {
+                                    pThis->m_calcSize.RequestFolderSize(item.fullPath, pThis->m_hwnd, WM_NOTIFY_FOLDER_SIZE, item.modifiedTime);
+                                }
                             }
                         }
+                        if (anyCached) pThis->NotifyStatus();
                     }
                     pThis->StartCustomIconLoader();
                     pThis->StartThumbnailLoader();
@@ -4568,6 +4809,15 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                     pThis->m_preventRenameOnActivate = false;
                     return TRUE; // Cancel label edit
                 }
+                // Suppress SysListView32's internal slow-click rename timer firing right after
+                // a double-click (we handle WM_LBUTTONDBLCLK directly without passing it to SysListView32).
+                if (pThis->m_lastDoubleClickTick != 0) {
+                    ULONGLONG elapsed = GetTickCount64() - pThis->m_lastDoubleClickTick;
+                    if (elapsed < (ULONGLONG)(GetDoubleClickTime() + 1000)) {
+                        return TRUE;
+                    }
+                    pThis->m_lastDoubleClickTick = 0;
+                }
                 HWND hEdit = ListView_GetEditControl(pThis->m_hwnd);
                 if (hEdit) {
                     pThis->m_imeComposing = false;
@@ -4627,10 +4877,20 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                     int row = pDisp->item.iItem;
                     if (row >= 0 && row < (int)pThis->m_filteredIndices.size()) {
                         int idx = pThis->m_filteredIndices[row];
-                        const auto& item = pThis->m_allItems[idx];
-                        if (ShellUtils::RenameItem(pThis->m_hwnd, item.fullPath, pDisp->item.pszText)) {
+                        std::wstring oldPath = pThis->m_allItems[idx].fullPath;
+                        std::wstring newName = pDisp->item.pszText;
+                        bool isVirt = ShellUtils::IsVirtualShellPath(oldPath);
+                        if (ShellUtils::RenameItem(pThis->m_hwnd, oldPath, newName)) {
                             pThis->m_pendingRefreshAfterRename = false;
+                            KillTimer(pThis->m_hwnd, 703);
+                            pThis->m_pendingSelectPath = isVirt
+                                ? newName
+                                : Util::CombinePath(ShellUtils::GetParentPath(oldPath), newName);
+                            pThis->m_pendingRenameAfterSelect = false;
                             pThis->Refresh();
+                            if (!isVirt && IsWindow(pThis->m_hwnd)) {
+                                SetFocus(pThis->m_hwnd);
+                            }
                             didRefresh = true;
                         }
                     }
@@ -4696,13 +4956,19 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 SelectObject(hdc, hOldPen);
                                 DeleteObject(hPen);
 
-                                // 3. Icon / Thumbnail (32x32)
-                                int iconSize = Theme::Get().Scale(32, pThis->m_hwnd);
-                                int iconX = rcItem.left + Theme::Get().Scale(16, pThis->m_hwnd);
+                                // 3. Shared compact layout (checkbox + icon + balanced columns)
+                                ContentViewLayout cvl = ComputeContentViewLayout(pThis->m_hwnd, rcItem, pThis->m_contentHasCol2);
+                                if (cvl.showChk) {
+                                    DrawItemCheckBox(hdc, cvl.rcChk, isSelected, pThis->m_hwnd);
+                                }
+
+                                // 4. Icon / Thumbnail (32x32)
+                                int iconSize = cvl.iconSize;
+                                int iconX = cvl.iconX;
                                 int iconY = rcItem.top + (rcItem.bottom - rcItem.top - iconSize) / 2;
                                 RECT rcIcon = { iconX, iconY, iconX + iconSize, iconY + iconSize };
 
-                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime);
+                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime, item.size);
                                 if (sharedThumb && sharedThumb->hbmp) {
                                     DrawThumbnail(hdc, rcIcon, sharedThumb->hbmp, sharedThumb->hasAlpha, isSelected, isHot, pThis->m_hwnd);
                                 } else {
@@ -4721,22 +4987,15 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                     ShellUtils::BlendRectWithColor(hdc, rcIcon, bgClr, alpha);
                                 }
 
-                                // 4. Column positions strictly matching Explorer standards:
-                                // Column 1 starts after icon; Column 2 starts at ~40%; Column 3 starts at ~75%
-                                int itemW = rcItem.right - rcItem.left;
-                                int col1Left = iconX + iconSize + Theme::Get().Scale(12, pThis->m_hwnd);
-                                int col2Left = rcItem.left + itemW * 40 / 100;
-                                if (col2Left < col1Left + Theme::Get().Scale(140, pThis->m_hwnd)) {
-                                    col2Left = col1Left + Theme::Get().Scale(140, pThis->m_hwnd);
-                                }
-                                int col3Left = rcItem.left + itemW * 75 / 100;
-                                if (col3Left < col2Left + Theme::Get().Scale(160, pThis->m_hwnd)) {
-                                    col3Left = col2Left + Theme::Get().Scale(160, pThis->m_hwnd);
-                                }
-
-                                int col1Right = col2Left - Theme::Get().Scale(16, pThis->m_hwnd);
-                                int col2Right = col3Left - Theme::Get().Scale(16, pThis->m_hwnd);
-                                int col3Right = rcItem.right - Theme::Get().Scale(16, pThis->m_hwnd);
+                                // 5. Column positions (compact, capped so filename & date stay close together)
+                                int col1Left = cvl.col1Left;
+                                int col1Right = cvl.col1Right;
+                                int col2Left = cvl.col2Left;
+                                int col2Right = cvl.col2Right;
+                                int col3Left = cvl.col3Left;
+                                int col3Right = cvl.col3Right;
+                                int dateLeft = cvl.dateLeft;
+                                int dateRight = cvl.dateRight;
 
                                 // Two-line text grid: Line 1 (top) and Line 2 (bottom)
                                 int lineH = Theme::Get().Scale(16, pThis->m_hwnd);
@@ -4777,21 +5036,20 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                         StringCchPrintfW(spaceText, 128, L"%s 可用 / 共 %s",
                                                          Util::FormatBytes(freeBytes).c_str(),
                                                          Util::FormatBytes(totalBytes).c_str());
-                                        RECT rcCol3L1 = { col3Left, line1Top, col3Right, line1Bottom };
+                                        int drvBarRight = (std::min)(col3Right, col3Left + Theme::Get().Scale(260, pThis->m_hwnd));
+                                        RECT rcCol3L1 = { col3Left, line1Top, drvBarRight, line1Bottom };
                                         DrawTextW(hdc, spaceText, -1, &rcCol3L1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                                         int barH = Theme::Get().Scale(6, pThis->m_hwnd);
                                         int barY = line2Top + (lineH - barH) / 2;
-                                        RECT barRc = { col3Left, barY, col3Right, barY + barH };
+                                        RECT barRc = { col3Left, barY, drvBarRight, barY + barH };
                                         DrawDriveCapacityBar(hdc, barRc, freeBytes, totalBytes);
                                     }
                                 } else if (item.isFolder) {
-                                    // Folder:
-                                    // Col 2: blank
-                                    // Col 3: Line 1: 修改日期 (vertically aligned with folder name on Line 1)
+                                    // Folder: align date with Col 3 if mixed with files, or right next to name if folders-only
                                     if (!dateStr.empty()) {
                                         std::wstring col3Line1 = L"修改日期: " + dateStr;
-                                        RECT rcCol3L1 = { col3Left, line1Top, col3Right, line1Bottom };
+                                        RECT rcCol3L1 = { dateLeft, line1Top, dateRight, line1Bottom };
                                         DrawTextW(hdc, col3Line1.c_str(), -1, &rcCol3L1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                                     }
                                 } else {
@@ -4892,7 +5150,7 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 }
 
                                 // 4. Draw thumbnail or system icon
-                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime);
+                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime, item.size);
                                 if (sharedThumb && sharedThumb->hbmp) {
                                     DrawThumbnail(hdc, rcIcon, sharedThumb->hbmp, sharedThumb->hasAlpha, isSelected, isHot, pThis->m_hwnd);
                                 } else {
@@ -5017,6 +5275,10 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                         DrawTextW(hdc, spaceText, -1, &rcSpace, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                                     }
                                 }
+                                if (Config::Get().showItemCheckBoxes) {
+                                    RECT rcChk = GetIconViewCheckBoxRect(rcCell, pThis->m_hwnd);
+                                    DrawItemCheckBox(hdc, rcChk, isSelected, pThis->m_hwnd);
+                                }
                                 SelectObject(hdc, oldFont);
 
                                 return CDRF_SKIPDEFAULT;
@@ -5117,7 +5379,7 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                             int idx = pThis->m_filteredIndices[row];
                             if (idx >= 0 && idx < (int)pThis->m_allItems.size()) {
                                 const auto& item = pThis->m_allItems[idx];
-                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime);
+                                auto sharedThumb = pThis->GetThumbnail(item.fullPath, item.modifiedTime, item.size);
                                 if (sharedThumb && sharedThumb->hbmp) {
                                     RECT rcIcon = { 0 };
                                     if (ListView_GetItemRect(pThis->m_hwnd, row, &rcIcon, LVIR_ICON)) {
@@ -5146,8 +5408,9 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                         }
                     }
 
-                    // 2. Grid lines - subtle horizontal dividers only (Details view only)
-                    if (Config::Get().showGridLines && pThis->m_viewMode == 0 && row >= 0) {
+                    // 2. Grid lines - subtle horizontal dividers only (Details view only;
+                    // skip on selected/hot rows so we never overwrite the selection box bottom border!)
+                    if (Config::Get().showGridLines && pThis->m_viewMode == 0 && row >= 0 && !isSelected && !isHot) {
                         RECT rcItem;
                         ListView_GetItemRect(pThis->m_hwnd, row, &rcItem, LVIR_BOUNDS);
                         COLORREF gridClr = Theme::Get().IsDarkMode() ? RGB(45, 47, 52) : RGB(235, 238, 242);
@@ -5159,7 +5422,7 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                         DeleteObject(hPen);
                     }
 
-                    // 3. Item checkbox custom rendering (Details view only)
+                    // 3. Item checkbox custom rendering (Details view)
                     if (Config::Get().showItemCheckBoxes && pThis->m_viewMode == 0 && row >= 0) {
                         RECT rcIcon = { 0 };
                         RECT rcItem = { 0 };
@@ -5169,33 +5432,18 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                             if (slotW > 0) {
                                 HDC hdc = pcd->nmcd.hdc;
                                 HBRUSH hbrRowBg = isSelected ? Theme::Get().BrushSelected() : Theme::Get().BrushBackground();
-                                RECT rcSlot = { rcItem.left, rcItem.top, rcIcon.left, rcItem.bottom };
+                                RECT rcSlot = isSelected
+                                    ? RECT{ rcItem.left + 1, rcItem.top + 1, rcIcon.left, rcItem.bottom - 1 }
+                                    : RECT{ rcItem.left, rcItem.top, rcIcon.left, rcItem.bottom };
                                 FillRect(hdc, &rcSlot, hbrRowBg);
 
                                 int boxSize = Theme::Get().Scale(14, pThis->m_hwnd);
-                                int rad = Theme::Get().Scale(3, pThis->m_hwnd);
                                 int boxX = rcItem.left + (slotW - boxSize) / 2;
                                 int boxY = rcItem.top + (rcItem.bottom - rcItem.top - boxSize) / 2;
                                 RECT rcBox = { boxX, boxY, boxX + boxSize, boxY + boxSize };
 
                                 bool isChecked = (ListView_GetItemState(pThis->m_hwnd, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
-                                bool isDark = Theme::Get().IsDarkMode();
-                                COLORREF boxBg = isChecked ? Theme::Get().ClrAccent() : (isDark ? RGB(45, 45, 45) : RGB(255, 255, 255));
-                                COLORREF boxBorder = isChecked ? Theme::Get().ClrAccent() : (isDark ? RGB(110, 110, 110) : RGB(160, 160, 160));
-
-                                HBRUSH hbrBox = CreateSolidBrush(boxBg);
-                                HPEN hpenBox = CreatePen(PS_SOLID, 1, boxBorder);
-                                HGDIOBJ oldBrush = SelectObject(hdc, hbrBox);
-                                HGDIOBJ oldPen = SelectObject(hdc, hpenBox);
-                                RoundRect(hdc, rcBox.left, rcBox.top, rcBox.right, rcBox.bottom, rad, rad);
-                                SelectObject(hdc, oldBrush);
-                                SelectObject(hdc, oldPen);
-                                DeleteObject(hbrBox);
-                                DeleteObject(hpenBox);
-
-                                if (isChecked) {
-                                    DrawSmoothCheckmark(hdc, rcBox, pThis->m_hwnd);
-                                }
+                                DrawItemCheckBox(hdc, rcBox, isChecked, pThis->m_hwnd);
                             }
                         }
                     }
@@ -5354,6 +5602,7 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                 pThis->m_allItems.reserve(startIdx + pBatch->size());
                 pThis->m_filteredIndices.reserve(pThis->m_filteredIndices.size() + pBatch->size());
                 for (auto& item : *pBatch) {
+                    if (!item.isFolder || item.isDrive) pThis->m_contentHasCol2 = true;
                     pThis->m_allItems.push_back(std::move(item));
                     pThis->m_filteredIndices.push_back((int)startIdx++);
                 }
@@ -5410,11 +5659,21 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                     pThis->NotifyStatus();
                     pThis->m_watcher.Watch(pThis->m_currentPath, pThis->m_hwnd, WM_NOTIFY_DIR_CHANGED);
                     if (pThis->m_calcFolderSize && pThis->m_currentPath != L"此电脑" && pThis->m_currentPath != L"This PC") {
-                        for (const auto& item : pThis->m_allItems) {
+                        bool anyCached = false;
+                        for (auto& item : pThis->m_allItems) {
                             if (item.isFolder && !item.isDrive) {
-                                pThis->m_calcSize.RequestFolderSize(item.fullPath, pThis->m_hwnd, WM_NOTIFY_FOLDER_SIZE);
+                                uint64_t cachedSz = 0;
+                                if (FolderSizeCalculator::TryGetCachedSize(item.fullPath, item.modifiedTime, cachedSz)) {
+                                    item.size = cachedSz;
+                                    item.isSizeCalculated = true;
+                                    item.cachedSizeValid = false;
+                                    anyCached = true;
+                                } else {
+                                    pThis->m_calcSize.RequestFolderSize(item.fullPath, pThis->m_hwnd, WM_NOTIFY_FOLDER_SIZE, item.modifiedTime);
+                                }
                             }
                         }
+                        if (anyCached) pThis->NotifyStatus();
                     }
                     pThis->StartCustomIconLoader();
                     pThis->StartThumbnailLoader();

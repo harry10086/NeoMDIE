@@ -112,6 +112,7 @@ private:
     HACCEL m_hAccel = nullptr;
 
     HWND m_hwnd = nullptr;
+    HWND m_lastFocusedChild = nullptr;
     HINSTANCE m_hInstance = nullptr;
 
     // Navigation buttons

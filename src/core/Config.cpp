@@ -91,7 +91,7 @@ void Config::Load() {
     tabDoubleClickAction = GetPrivateProfileIntW(secGeneral, L"TabDblClickAction", 0, m_iniPath.c_str());
     autoExpandTree = GetPrivateProfileIntW(secGeneral, L"AutoExpandTree", 1, m_iniPath.c_str()) != 0;
     searchSubfoldersDefault = GetPrivateProfileIntW(secGeneral, L"SearchSubfolders", 0, m_iniPath.c_str()) != 0;
-    singleInstance = GetPrivateProfileIntW(secGeneral, L"SingleInstance", 1, m_iniPath.c_str()) != 0;
+    singleInstance = true; // Fixed single-instance mode (ignore legacy SingleInstance=0)
     autoCheckUpdates = GetPrivateProfileIntW(secGeneral, L"AutoCheckUpdates", 1, m_iniPath.c_str()) != 0;
     autoCheckIntervalHours = GetPrivateProfileIntW(secGeneral, L"AutoCheckIntervalHours", 24, m_iniPath.c_str());
     if (autoCheckIntervalHours < 1) autoCheckIntervalHours = 24;
@@ -516,7 +516,7 @@ void Config::Save() {
     out << L"FoldersFirst=" << (foldersFirst ? 1 : 0) << L"\r\n";
     out << L"CalcFolderSize=" << (calcFolderSize ? 1 : 0) << L"\r\n";
     out << L"GesturesEnabled=" << (gesturesEnabled ? 1 : 0) << L"\r\n";
-    out << L"SingleInstance=" << (singleInstance ? 1 : 0) << L"\r\n";
+    out << L"SingleInstance=1\r\n";
     out << L"AutoCheckUpdates=" << (autoCheckUpdates ? 1 : 0) << L"\r\n";
     out << L"AutoCheckIntervalHours=" << autoCheckIntervalHours << L"\r\n";
     out << L"LastUpdateCheckTime=" << lastUpdateCheckTime << L"\r\n";

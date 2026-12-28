@@ -2989,14 +2989,51 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
                 }
                 auto& i18n = I18n::Get();
 
-                // 1. Elevate NeoMDIE Custom Commands TO THE VERY TOP
+                // Query Windows Shell context menu at indexMenu = 0 FIRST (matching Windows Explorer).
+                // Passing a non-zero indexMenu causes static verbs (e.g. Antigravity IDE / Favorites / Take Ownership)
+                // and extensions like Bandizip to interleave at wrong offsets and split menu groups apart!
+                if (GetCapture()) ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+
+                // Safe in-thread QueryContextMenu with Structured Exception Handling (__try / __except)
+                // COM apartment rules require IContextMenu::QueryContextMenu to run on the creating STA thread,
+                // or background thread inter-thread COM calls will block/hang or return raw unmangled verb strings.
+                SafeQueryContextMenu(pContextMenu, hMenu, 0, 1, 0x6FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME);
+
+                // Clean up any broken/raw verbs or shell items if necessary
+                int totalItems = GetMenuItemCount(hMenu);
+                for (int i = totalItems - 1; i >= 0; --i) {
+                    wchar_t itemText[256] = { 0 };
+                    MENUITEMINFOW mii = { sizeof(mii) };
+                    mii.fMask = MIIM_STRING | MIIM_SUBMENU | MIIM_ID;
+                    mii.dwTypeData = itemText;
+                    mii.cch = 256;
+                    if (GetMenuItemInfoW(hMenu, i, TRUE, &mii)) {
+                        // Filter out empty or raw shell verb scripts if any
+                        std::wstring s = itemText;
+                        if (s.find(L"powershell -") != std::wstring::npos ||
+                            s.find(L"cmd.exe /c") != std::wstring::npos) {
+                            DeleteMenu(hMenu, i, MF_BYPOSITION);
+                        }
+                    }
+                }
+
+                // Prepend NeoMDIE custom commands at the very top AFTER QueryContextMenu so
+                // Shell's internal menu ordering (and all owner-drawn/submenu handles) stay 100% intact.
+                UINT insertPos = 0;
+                auto insertTopCmd = [&](UINT id, const wchar_t* text) {
+                    InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, id, text);
+                };
+                auto insertTopSep = [&]() {
+                    InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+                };
                 if (isDir) {
-                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_NEW_TAB, i18n.Pick(L"在新标签页中打开(&T)", L"在新分頁中開啟(&T)", L"Open in New Tab(&T)", L"新しいタブで開く(&T)"));
-                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_BG_TAB, i18n.Pick(L"在后台新标签页中打开(&B)", L"在背景新分頁中開啟(&B)", L"Open in Background Tab(&B)", L"バックグラウンド タブで開く(&B)"));
-                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_SPLIT, i18n.Pick(L"在新栏中打开(&S)", L"在新窗格中開啟(&S)", L"Open in New Pane(&S)", L"新しいペインで開く(&S)"));
-                    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                    insertTopCmd(CMD_NEOMDIE_OPEN_NEW_TAB, i18n.Pick(L"在新标签页中打开(&T)", L"在新分頁中開啟(&T)", L"Open in New Tab(&T)", L"新しいタブで開く(&T)"));
+                    insertTopCmd(CMD_NEOMDIE_OPEN_BG_TAB, i18n.Pick(L"在后台新标签页中打开(&B)", L"在背景新分頁中開啟(&B)", L"Open in Background Tab(&B)", L"バックグラウンド タブで開く(&B)"));
+                    insertTopCmd(CMD_NEOMDIE_OPEN_SPLIT, i18n.Pick(L"在新栏中打开(&S)", L"在新窗格中開啟(&S)", L"Open in New Pane(&S)", L"新しいペインで開く(&S)"));
+                    insertTopSep();
                     if (!isVirtualFirst) {
-                        AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_PIN_QUICKACCESS, i18n.Pick(L"固定到快速访问(&P)", L"釘選至快速存取(&P)", L"Pin to Quick Access(&P)", L"クイック アクセスにピン留め(&P)"));
+                        insertTopCmd(CMD_NEOMDIE_PIN_QUICKACCESS, i18n.Pick(L"固定到快速访问(&P)", L"釘選至快速存取(&P)", L"Pin to Quick Access(&P)", L"クイック アクセスにピン留め(&P)"));
                         if (FolderIconCustomizer::CanCustomizeFolder(firstPath)) {
                             HMENU hIconSub = CreatePopupMenu();
                             const auto& qColors = FolderIconCustomizer::GetQuickColors();
@@ -3022,44 +3059,17 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
                             AppendMenuW(hIconSub, MF_SEPARATOR, 0, nullptr);
                             AppendMenuW(hIconSub, MF_STRING, CMD_FOLDER_ICON_DIALOG, i18n.Pick(L"自定义图标样式(&C)...", L"自訂圖示樣式(&C)...", L"Customize Icon Style(&C)...", L"アイコン スタイルをカスタマイズ(&C)..."));
                             AppendMenuW(hIconSub, MF_STRING, CMD_FOLDER_ICON_RESTORE, i18n.Pick(L"恢复默认图标(&R)", L"還原預設圖示(&R)", L"Restore Default Icon(&R)", L"既定のアイコンに戻す(&R)"));
-                            AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hIconSub, i18n.Pick(L"定制文件夹图标(&I)", L"自訂資料夾圖示(&I)", L"Customize Folder Icon(&I)", L"フォルダー アイコン(&I)"));
+                            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_POPUP, (UINT_PTR)hIconSub, i18n.Pick(L"定制文件夹图标(&I)", L"自訂資料夾圖示(&I)", L"Customize Folder Icon(&I)", L"フォルダー アイコン(&I)"));
                         }
                     }
                 }
-                AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_OPEN_EXPLORER, i18n.Pick(L"在资源管理器中打开(&E)", L"在檔案總管中開啟(&E)", L"Open in File Explorer(&E)", L"エクスプローラーで開く(&E)"));
+                insertTopCmd(CMD_NEOMDIE_OPEN_EXPLORER, i18n.Pick(L"在资源管理器中打开(&E)", L"在檔案總管中開啟(&E)", L"Open in File Explorer(&E)", L"エクスプローラーで開く(&E)"));
                 if (!isVirtualFirst) {
-                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_COPY_PATH, i18n.Pick(L"复制完整路径(&A)", L"複製完整路徑(&A)", L"Copy Full Path(&A)", L"フルパスをコピー(&A)"));
-                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_ADD_LINKS, i18n.Pick(L"添加到链接栏(&L)", L"加入連結列(&L)", L"Add to Links Bar(&L)", L"リンク バーに追加(&L)"));
-                    AppendMenuW(hMenu, MF_STRING, CMD_NEOMDIE_TERMINAL, i18n.Pick(L"打开命令CMD(&C)", L"開啟命令提示字元 CMD(&C)", L"Open CMD(&C)", L"コマンド プロンプトを開く(&C)"));
+                    insertTopCmd(CMD_NEOMDIE_COPY_PATH, i18n.Pick(L"复制完整路径(&A)", L"複製完整路徑(&A)", L"Copy Full Path(&A)", L"フルパスをコピー(&A)"));
+                    insertTopCmd(CMD_NEOMDIE_ADD_LINKS, i18n.Pick(L"添加到链接栏(&L)", L"加入連結列(&L)", L"Add to Links Bar(&L)", L"リンク バーに追加(&L)"));
+                    insertTopCmd(CMD_NEOMDIE_TERMINAL, i18n.Pick(L"打开命令CMD(&C)", L"開啟命令提示字元 CMD(&C)", L"Open CMD(&C)", L"コマンド プロンプトを開く(&C)"));
                 }
-                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-
-                int topItemsCount = GetMenuItemCount(hMenu);
-                if (GetCapture()) ReleaseCapture();
-                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-
-                // Safe in-thread QueryContextMenu with Structured Exception Handling (__try / __except)
-                // COM apartment rules require IContextMenu::QueryContextMenu to run on the creating STA thread,
-                // or background thread inter-thread COM calls will block/hang or return raw unmangled verb strings.
-                SafeQueryContextMenu(pContextMenu, hMenu, (UINT)topItemsCount, 1, 0x6FFF, CMF_NORMAL | CMF_EXPLORE);
-
-                // Clean up any broken/raw verbs or shell items if necessary
-                int totalItems = GetMenuItemCount(hMenu);
-                for (int i = totalItems - 1; i >= topItemsCount; --i) {
-                    wchar_t itemText[256] = { 0 };
-                    MENUITEMINFOW mii = { sizeof(mii) };
-                    mii.fMask = MIIM_STRING | MIIM_SUBMENU | MIIM_ID;
-                    mii.dwTypeData = itemText;
-                    mii.cch = 256;
-                    if (GetMenuItemInfoW(hMenu, i, TRUE, &mii)) {
-                        // Filter out empty or raw shell verb scripts if any
-                        std::wstring s = itemText;
-                        if (s.find(L"powershell -") != std::wstring::npos ||
-                            s.find(L"cmd.exe /c") != std::wstring::npos) {
-                            DeleteMenu(hMenu, i, MF_BYPOSITION);
-                        }
-                    }
-                }
+                insertTopSep();
 
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 SetWindowSubclass(hwnd, ContextMenuSubclassProc, 9999, 0);
@@ -3087,7 +3097,7 @@ bool ShowContextMenu(HWND hwnd, const std::vector<std::wstring>& paths, POINT pt
                     wchar_t verbBuf[64] = { 0 };
                     pContextMenu->GetCommandString((UINT_PTR)(cmd - 1), GCS_VERBW, nullptr, (LPSTR)verbBuf, 64);
 
-                    if (isVirtualFirst && _wcsicmp(verbBuf, L"rename") == 0) {
+                    if (_wcsicmp(verbBuf, L"rename") == 0) {
                         PostMessageW(hwnd, WM_KEYDOWN, VK_F2, 0);
                     } else {
                         CMINVOKECOMMANDINFOEX cmi = { 0 };
@@ -5094,7 +5104,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.2.3";
+        const std::wstring currentVer = L"v1.2.4";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

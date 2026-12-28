@@ -3795,11 +3795,7 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_WIN_E_TRIGGERED: {
         RestoreFromTrayOrMinimized();
         SetForegroundWindow(m_hwnd);
-        if (Config::Get().singleInstance) {
-            m_tabBar.AddTab(L"This PC", true);
-        } else {
-            OnCommand(ID_FILE_NEW_WINDOW_CURRENT);
-        }
+        m_tabBar.AddTab(L"This PC", true);
         return 0;
     }
     case WM_ACTIVATE_INSTANCE: {
@@ -3913,10 +3909,39 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
     case WM_ACTIVATE: {
         if (LOWORD(wParam) == WA_INACTIVE) {
+            HWND hFoc = GetFocus();
+            if (hFoc && IsChild(hwnd, hFoc)) {
+                m_lastFocusedChild = hFoc;
+            }
             m_pressedCaptionBtn = 0;
             m_tabBar.SetCaptionHover(0, false);
             HideCaptionTooltip();
             ReleaseQuickPopupTopmost();
+            return 0;
+        } else if (HIWORD(wParam) == 0) {
+            // Restore focus to the last focused child (or active file list) and return 0
+            // so DefWindowProcW does NOT call SetFocus(hwnd) and steal focus back to the frame!
+            HWND hTarget = m_lastFocusedChild;
+            if (!hTarget || !IsWindow(hTarget) || !IsWindowVisible(hTarget) || !IsWindowEnabled(hTarget) || !IsChild(hwnd, hTarget)) {
+                FileListView* activeView = m_multiPane.GetActivePane();
+                hTarget = activeView ? activeView->GetHwnd() : nullptr;
+            }
+            if (hTarget && IsWindow(hTarget) && IsWindowVisible(hTarget) && IsWindowEnabled(hTarget) && GetFocus() != hTarget) {
+                SetFocus(hTarget);
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_SETFOCUS: {
+        HWND hTarget = m_lastFocusedChild;
+        if (!hTarget || !IsWindow(hTarget) || !IsWindowVisible(hTarget) || !IsWindowEnabled(hTarget) || !IsChild(hwnd, hTarget)) {
+            FileListView* activeView = m_multiPane.GetActivePane();
+            hTarget = activeView ? activeView->GetHwnd() : nullptr;
+        }
+        if (hTarget && IsWindow(hTarget) && IsWindowVisible(hTarget) && IsWindowEnabled(hTarget)) {
+            SetFocus(hTarget);
+            return 0;
         }
         break;
     }

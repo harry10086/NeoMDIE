@@ -79,7 +79,6 @@ static HWND s_hLangCombo = nullptr;
 static HWND s_hChkRestoreTabs = nullptr;
 static HWND s_hChkMinToTray = nullptr;
 static HWND s_hChkCloseToTray = nullptr;
-static HWND s_hChkSingleInstance = nullptr;
 static HWND s_hChkReplaceExplorer = nullptr;
 static HWND s_hChkAutoCheckUpdates = nullptr;
 static HWND s_hChkQuickPopup = nullptr;
@@ -1150,10 +1149,6 @@ void SettingsDialog::CreateControls(HWND hwnd) {
                                y0, 304, cfg.closeToTray);
   y0 += lineH + spacing;
 
-  s_hChkSingleInstance = createChk(0, i18n.Pick(L"只运行一个 NeoMDIE 程序实例 (单实例模式)", L"僅執行一個 NeoMDIE 執行個體 (單執行個體模式)", L"Single instance mode (allow only one running instance)", L"単一インスタンス モード (二重起動を防止)"),
-                                   y0, 306, cfg.singleInstance);
-  y0 += lineH + spacing;
-
   s_hChkReplaceExplorer = createChk(0, i18n.Pick(L"替代系统资源管理器作为默认文件管理器", L"取代系統檔案總管作為預設檔案管理員", L"Replace Windows Explorer as default file manager", L"エクスプローラーの代わりに既定のファイラーにする"),
                                    y0, 305, ShellUtils::IsExplorerReplaced());
   y0 += lineH + spacing;
@@ -1796,7 +1791,7 @@ void SettingsDialog::SaveSettings(HWND hwnd) {
   cfg.restoreTabsOnStartup = (SendMessageW(s_hChkRestoreTabs, BM_GETCHECK, 0, 0) == BST_CHECKED);
   cfg.minimizeToTray = (SendMessageW(s_hChkMinToTray, BM_GETCHECK, 0, 0) == BST_CHECKED);
   cfg.closeToTray = (SendMessageW(s_hChkCloseToTray, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  cfg.singleInstance = (SendMessageW(s_hChkSingleInstance, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  cfg.singleInstance = true;
 
   bool replaceExp = (SendMessageW(s_hChkReplaceExplorer, BM_GETCHECK, 0, 0) == BST_CHECKED);
   ShellUtils::SetExplorerReplaced(replaceExp);

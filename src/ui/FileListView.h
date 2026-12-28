@@ -196,6 +196,7 @@ private:
   bool m_pendingRefreshAfterRename = false;
   bool m_imeComposing = false;
   ULONGLONG m_lastImeEndTick = 0;
+  ULONGLONG m_lastDoubleClickTick = 0;
   std::wstring m_editInitialText;
   std::wstring m_typeSearchBuf;
   ULONGLONG m_typeSearchLastTick = 0;
@@ -208,6 +209,7 @@ private:
   GestureEngine m_gesture;
 
   int m_viewMode = 0;
+  bool m_contentHasCol2 = false;
   std::shared_ptr<std::atomic<bool>> m_searchCancelToken;
   int m_searchGeneration = 0;
   bool m_searchFlushPending = false;
@@ -237,7 +239,7 @@ private:
   void StartThumbnailLoader();
   void CancelThumbnailLoader();
   void ClearThumbnails();
-  std::shared_ptr<SharedThumbBitmap> GetThumbnail(const std::wstring& path, FILETIME modTime);
+  std::shared_ptr<SharedThumbBitmap> GetThumbnail(const std::wstring& path, FILETIME modTime, uint64_t fileSize = 0);
   std::wstring GetDimensions(const std::wstring& path);
 
   static const UINT WM_NOTIFY_DIR_CHANGED = WM_APP + 101;
