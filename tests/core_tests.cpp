@@ -188,6 +188,14 @@ int wmain() {
         Check(CompareShellItems(f10, f2, SortColumn::Name, false, true), "CompareShellItems natural numeric sort descending");
         Check(CompareShellItems(f10, f2, SortColumn::Size, true, true), "CompareShellItems size ascending (50 < 200)");
         Check(CompareShellItems(f2, f10, SortColumn::DateModified, true, true), "CompareShellItems DateModified ascending");
+
+        // Tie-breaker: equal size / modifiedTime / attributes must fall back to natural name order
+        NeoShellItem tA, tB;
+        tA.name = L"item2.txt";  tA.size = 100; tA.modifiedTime = MakeFileTime(500); tA.attributes = 32;
+        tB.name = L"item10.txt"; tB.size = 100; tB.modifiedTime = MakeFileTime(500); tB.attributes = 32;
+        Check(CompareShellItems(tA, tB, SortColumn::Size, true, true), "CompareShellItems Size tie-breaker sorts by name");
+        Check(CompareShellItems(tA, tB, SortColumn::DateModified, true, true), "CompareShellItems DateModified tie-breaker sorts by name");
+        Check(CompareShellItems(tA, tB, SortColumn::Attributes, true, true), "CompareShellItems Attributes tie-breaker sorts by name");
     }
 
     fs::path tempRoot = fs::temp_directory_path() / (L"neomdie_core_tests_" + std::to_wstring(GetCurrentProcessId()));

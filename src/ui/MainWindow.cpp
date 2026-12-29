@@ -310,6 +310,7 @@ HWND MainWindow::Create(HINSTANCE hInstance, int nCmdShow, const std::wstring& i
         startupActivePane->NotifyStatus();
     }
 
+    m_wasMaximizedBeforeTray = cfg.window.maximized;
     if (cfg.window.maximized) {
         ShowWindow(m_hwnd, SW_MAXIMIZE);
     } else {
@@ -437,7 +438,7 @@ void MainWindow::ReleaseQuickPopupTopmost() {
 }
 
 bool MainWindow::DismissQuickPopupIfActive() {
-    if (!m_isQuickPopupTopmost || !m_hwnd || !IsWindow(m_hwnd) ||
+    if ((!m_isQuickPopupTopmost && !m_quickPopupSavedValid) || !m_hwnd || !IsWindow(m_hwnd) ||
         !IsWindowVisible(m_hwnd) || IsIconic(m_hwnd)) {
         return false;
     }
@@ -456,9 +457,9 @@ bool MainWindow::DismissQuickPopupIfActive() {
 void MainWindow::TriggerQuickPopup() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
 
-    // Pressing the hotkey while already popped & focused toggles it away cleanly
-    if (m_isQuickPopupTopmost && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd) &&
-        GetForegroundWindow() == m_hwnd) {
+    // Pressing the hotkey while the quick-popup window is visible toggles it away cleanly,
+    // even if another app currently has focus (e.g. after switching apps or dragging a file).
+    if ((m_isQuickPopupTopmost || m_quickPopupSavedValid) && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd)) {
         DismissQuickPopupIfActive();
         return;
     }
@@ -3886,7 +3887,7 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 m_tabBar.SetCaptionHover(0, false);
                 HideCaptionTooltip();
                 if (ht == HTMINBUTTON) {
-                    ShowWindow(hwnd, SW_MINIMIZE);
+                    SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
                 } else if (ht == HTMAXBUTTON) {
                     ReleaseQuickPopupTopmost();
                     m_quickPopupSavedValid = false;
@@ -3907,6 +3908,10 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
         break;
     }
+    case (WM_APP + 210): { // WM_QUICK_POPUP_AFTER_DROP
+        DismissQuickPopupIfActive();
+        return 0;
+    }
     case WM_ACTIVATE: {
         if (LOWORD(wParam) == WA_INACTIVE) {
             HWND hFoc = GetFocus();
@@ -3917,6 +3922,12 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             m_tabBar.SetCaptionHover(0, false);
             HideCaptionTooltip();
             ReleaseQuickPopupTopmost();
+            if (FileListView* activeView = m_multiPane.GetActivePane()) {
+                HWND hLv = activeView->GetHwnd();
+                if (hLv && IsWindow(hLv)) {
+                    SendMessageW(hLv, WM_CANCELMODE, 0, 0);
+                }
+            }
             return 0;
         } else if (HIWORD(wParam) == 0) {
             // Restore focus to the last focused child (or active file list) and return 0
@@ -4245,8 +4256,8 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
 
     case WM_EXITSIZEMOVE:
-        // User explicitly moved or resized the window — respect their new geometry
-        m_quickPopupSavedValid = false;
+        // Do NOT discard m_quickPopupSavedValid here: temporary moves/resizes during a
+        // global quick-popup session must never overwrite the user's remembered window placement!
         break;
 
     case WM_SYSCOMMAND: {
@@ -4262,6 +4273,10 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
             }
+        }
+        if (cmd == SC_RESTORE && IsIconic(hwnd) && m_quickPopupSavedValid) {
+            RestoreFromTrayOrMinimized();
+            return 0;
         }
         if (cmd == SC_RESTORE && IsZoomed(hwnd)) {
             WINDOWPLACEMENT wp = { sizeof(wp) };

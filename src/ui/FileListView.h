@@ -167,6 +167,9 @@ private:
   std::wstring m_currentPath;
   std::vector<NeoShellItem> m_allItems;
   std::vector<int> m_filteredIndices;
+  std::unordered_map<std::wstring, size_t> m_pathToItemIndex;
+  bool m_pathIndexDirty = true;
+  bool m_statusFlushPending = false;
 
   std::vector<std::wstring> m_history;
   std::vector<PaneViewState> m_historyStates;
@@ -197,6 +200,9 @@ private:
   bool m_imeComposing = false;
   ULONGLONG m_lastImeEndTick = 0;
   ULONGLONG m_lastDoubleClickTick = 0;
+  ULONGLONG m_lastDirChangeRefreshTick = 0;
+  void CaptureSelectionPaths(std::vector<std::wstring>& outSelected, std::wstring& outFocused) const;
+  void RestoreSelectionPaths(const std::vector<std::wstring>& savedSelected, const std::wstring& savedFocused);
   std::wstring m_editInitialText;
   std::wstring m_typeSearchBuf;
   ULONGLONG m_typeSearchLastTick = 0;

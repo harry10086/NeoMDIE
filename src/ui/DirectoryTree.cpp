@@ -661,8 +661,11 @@ void DirectoryTree::PopulateChildren(HTREEITEM hParent,
     tvis.item.iImage = defaultFolderIcon;
     tvis.item.iSelectedImage = defaultFolderIcon;
 
-    bool hasSub = HasSubdirectories(item.second, Config::Get().showHidden, hideDot);
-    tvis.item.cChildren = hasSub ? 1 : 0;
+    // Optimistically show the expand arrow instead of synchronously opening every child
+    // subdirectory on the UI thread (huge win on network shares & deep folders).
+    // Empty folders automatically lose their expand arrow when expanded.
+    bool hasSub = true;
+    tvis.item.cChildren = 1;
 
     TreeNodeData *pData = new TreeNodeData{item.second, false, false};
     m_nodeDataList.push_back(pData);

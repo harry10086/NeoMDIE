@@ -668,9 +668,8 @@ int GetItemIconIndex(const std::wstring& path, DWORD attr, bool isFolder, bool f
 
         // Check special known folder icon cache (Desktop, Downloads, Documents, Pictures, Music, Videos)
         static std::unordered_map<std::wstring, int> s_specialFolderIcons;
-        static bool s_specialInited = false;
-        if (!s_specialInited) {
-            s_specialInited = true;
+        static std::once_flag s_specialOnce;
+        std::call_once(s_specialOnce, []() {
             auto cacheFolder = [](int csidl) {
                 wchar_t buf[MAX_PATH];
                 if (SHGetFolderPathW(nullptr, csidl, nullptr, 0, buf) == S_OK) {
@@ -697,7 +696,7 @@ int GetItemIconIndex(const std::wstring& path, DWORD attr, bool isFolder, bool f
                     s_specialFolderIcons[dlLower] = sfi.iIcon;
                 }
             }
-        }
+        });
         if (!path.empty()) {
             std::wstring norm = Util::NormalizePath(path);
             std::wstring lower = norm;
@@ -5104,7 +5103,7 @@ void CheckForUpdates(HWND hwndParent) {
         std::wstring wTagName = Util::Utf8ToWide(tagName);
         std::wstring wHtmlUrl = Util::Utf8ToWide(htmlUrl);
 
-        const std::wstring currentVer = L"v1.2.4";
+        const std::wstring currentVer = L"v1.2.5";
         if (!wTagName.empty() && wTagName != currentVer) {
             std::wstring msg = isZh
                 ? (L"发现 NeoMDIE 新版本: " + wTagName + L" (当前版本: " + currentVer + L")\n\n下载路径与发布页面:\n" + wHtmlUrl + L"\n\n是否立即前往 GitHub 下载更新？")

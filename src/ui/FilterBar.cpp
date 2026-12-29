@@ -1,6 +1,17 @@
 #include "FilterBar.h"
 #include "Theme.h"
+#include "..\core\Config.h"
 #include "..\core\I18n.h"
+
+static std::wstring EscapeMenuAmpersands(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 4);
+    for (wchar_t ch : s) {
+        if (ch == L'&') out += L"&&";
+        else out += ch;
+    }
+    return out;
+}
 
 static const wchar_t* FILTERBAR_CLASS = L"NeoMDIE_FilterBar";
 
@@ -91,7 +102,22 @@ void FilterBar::UpdateClearButton() {
     }
 }
 
+void FilterBar::ScheduleFilterNotify() {
+    if (!m_hwnd) return;
+    KillTimer(m_hwnd, TIMER_DEBOUNCE);
+    SetTimer(m_hwnd, TIMER_DEBOUNCE, 200, nullptr);
+}
+
+void FilterBar::FlushFilterNotify() {
+    if (!m_hwnd) return;
+    KillTimer(m_hwnd, TIMER_DEBOUNCE);
+    if (onFilterChanged) {
+        onFilterChanged(GetText(), m_searchSubfolders, m_matchCase);
+    }
+}
+
 void FilterBar::Clear() {
+    if (m_hwnd) KillTimer(m_hwnd, TIMER_DEBOUNCE);
     SetWindowTextW(m_hwndEdit, L"");
     UpdateClearButton();
 }
@@ -160,6 +186,62 @@ void FilterBar::UpdateLayout(int x, int y, int width, int height) {
     }
 }
 
+void FilterBar::RecordCurrentQuery() {
+    if (!m_hwndEdit) return;
+    std::wstring q = GetText();
+    if (Config::Get().AddSearchHistory(q)) {
+        Config::Get().Save();
+    }
+}
+
+void FilterBar::ApplyHistoryQuery(const std::wstring& query) {
+    if (!m_hwndEdit) return;
+    m_suppressNotify = true;
+    SetWindowTextW(m_hwndEdit, query.c_str());
+    m_suppressNotify = false;
+    UpdateClearButton();
+    if (Config::Get().AddSearchHistory(query)) {
+        Config::Get().Save();
+    }
+    if (onFilterChanged) {
+        onFilterChanged(query, m_searchSubfolders, m_matchCase);
+    }
+    ::SetFocus(m_hwndEdit);
+    int len = GetWindowTextLengthW(m_hwndEdit);
+    SendMessageW(m_hwndEdit, EM_SETSEL, len, len);
+}
+
+void FilterBar::ShowHistoryMenu() {
+    auto& i18n = I18n::Get();
+    const auto& hist = Config::Get().searchHistory;
+    HMENU hMenu = CreatePopupMenu();
+
+    if (hist.empty()) {
+        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0,
+                    i18n.Pick(L"暂无搜索历史", L"暫無搜尋歷史", L"No recent searches", L"検索履歴はありません"));
+    } else {
+        for (size_t i = 0; i < hist.size() && i < Config::kMaxSearchHistory; ++i) {
+            std::wstring label = EscapeMenuAmpersands(hist[i]);
+            AppendMenuW(hMenu, MF_STRING, 100 + (UINT)i, label.c_str());
+        }
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING, 200,
+                    i18n.Pick(L"清空搜索历史", L"清空搜尋歷史", L"Clear Search History", L"検索履歴を消去"));
+    }
+
+    RECT rcBar;
+    GetWindowRect(m_hwnd, &rcBar);
+    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, rcBar.left, rcBar.bottom, 0, m_hwnd, nullptr);
+    DestroyMenu(hMenu);
+
+    if (cmd >= 100 && cmd < 100 + (int)hist.size()) {
+        ApplyHistoryQuery(hist[cmd - 100]);
+    } else if (cmd == 200) {
+        Config::Get().ClearSearchHistory();
+        Config::Get().Save();
+    }
+}
+
 void FilterBar::ShowOptionsMenu() {
     auto& i18n = I18n::Get();
     HMENU hMenu = CreatePopupMenu();
@@ -168,6 +250,20 @@ void FilterBar::ShowOptionsMenu() {
                 1, i18n.Pick(L"包含子文件夹 (递归搜索)", L"包含子資料夾 (遞迴搜尋)", L"Include Subfolders (Recursive)", L"サブフォルダーを含める (再帰検索)"));
     AppendMenuW(hMenu, MF_STRING | (m_matchCase ? MF_CHECKED : MF_UNCHECKED),
                 2, i18n.Pick(L"区分大小写", L"區分大小寫", L"Match Case", L"大文字と小文字を区別する"));
+
+    const auto& hist = Config::Get().searchHistory;
+    if (!hist.empty()) {
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0,
+                    i18n.Pick(L"最近搜索", L"最近搜尋", L"Recent Searches", L"最近の検索"));
+        for (size_t i = 0; i < hist.size() && i < Config::kMaxSearchHistory; ++i) {
+            std::wstring label = EscapeMenuAmpersands(hist[i]);
+            AppendMenuW(hMenu, MF_STRING, 100 + (UINT)i, label.c_str());
+        }
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING, 200,
+                    i18n.Pick(L"清空搜索历史", L"清空搜尋歷史", L"Clear Search History", L"検索履歴を消去"));
+    }
 
     RECT rcBtn;
     GetWindowRect(m_hwndOptBtn, &rcBtn);
@@ -184,6 +280,11 @@ void FilterBar::ShowOptionsMenu() {
         if (onFilterChanged) {
             onFilterChanged(GetText(), m_searchSubfolders, m_matchCase);
         }
+    } else if (cmd >= 100 && cmd < 100 + (int)hist.size()) {
+        ApplyHistoryQuery(hist[cmd - 100]);
+    } else if (cmd == 200) {
+        Config::Get().ClearSearchHistory();
+        Config::Get().Save();
     }
 }
 
@@ -196,7 +297,20 @@ LRESULT CALLBACK FilterBar::EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam,
         break;
     case WM_KILLFOCUS:
         pThis->m_isFocused = false;
+        pThis->RecordCurrentQuery();
         InvalidateRect(pThis->m_hwnd, nullptr, TRUE);
+        break;
+    case WM_KEYDOWN:
+        if (wParam == VK_RETURN) {
+            pThis->RecordCurrentQuery();
+            pThis->FlushFilterNotify();
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (wParam == L'\r') {
+            return 0; // Suppress beep on Enter in single-line edit
+        }
         break;
     case WM_KEYUP: {
         if (wParam == VK_ESCAPE) {
@@ -204,8 +318,8 @@ LRESULT CALLBACK FilterBar::EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam,
             if (pThis->onEscapePressed) pThis->onEscapePressed();
             return 0;
         }
-        if (pThis->onFilterChanged) {
-            pThis->onFilterChanged(pThis->GetText(), pThis->m_searchSubfolders, pThis->m_matchCase);
+        if (wParam == VK_RETURN) {
+            return 0;
         }
         break;
     }
@@ -225,6 +339,27 @@ LRESULT CALLBACK FilterBar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
 
     switch (msg) {
+    case WM_LBUTTONDOWN: {
+        if (pThis) {
+            int x = GET_X_LPARAM(lParam);
+            if (x < Theme::Get().Scale(28, hwnd)) {
+                pThis->ShowHistoryMenu();
+                return 0;
+            }
+            if (pThis->m_hwndEdit) {
+                ::SetFocus(pThis->m_hwndEdit);
+                return 0;
+            }
+        }
+        break;
+    }
+    case WM_TIMER: {
+        if (wParam == TIMER_DEBOUNCE && pThis) {
+            pThis->FlushFilterNotify();
+            return 0;
+        }
+        break;
+    }
     case WM_COMMAND: {
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
@@ -240,8 +375,8 @@ LRESULT CALLBACK FilterBar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         } else if (id == 101 && code == EN_CHANGE && pThis) {
             pThis->UpdateClearButton();
-            if (!pThis->m_suppressNotify && pThis->onFilterChanged) {
-                pThis->onFilterChanged(pThis->GetText(), pThis->m_searchSubfolders, pThis->m_matchCase);
+            if (!pThis->m_suppressNotify) {
+                pThis->ScheduleFilterNotify();
             }
             return 0;
         }

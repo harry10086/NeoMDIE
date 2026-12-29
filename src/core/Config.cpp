@@ -148,6 +148,23 @@ void Config::Load() {
         }
     }
 
+    // Search History (latest 10 terms, newest first)
+    searchHistory.clear();
+    const wchar_t* secSearchHist = L"SearchHistory";
+    int shCount = GetPrivateProfileIntW(secSearchHist, L"Count", 0, m_iniPath.c_str());
+    for (int i = 0; i < shCount && searchHistory.size() < kMaxSearchHistory; ++i) {
+        wchar_t k[32], v[256];
+        StringCchPrintfW(k, 32, L"Item%d", i);
+        GetPrivateProfileStringW(secSearchHist, k, L"", v, 256, m_iniPath.c_str());
+        if (v[0] != L'\0') {
+            std::wstring s = v;
+            if (std::find_if(searchHistory.begin(), searchHistory.end(),
+                [&](const std::wstring& e) { return _wcsicmp(e.c_str(), s.c_str()) == 0; }) == searchHistory.end()) {
+                searchHistory.push_back(std::move(s));
+            }
+        }
+    }
+
     // Context Menu Blacklist (CLSIDs / SHELL:verbs excluded in blacklist mode)
     contextMenuBlacklist.clear();
     const wchar_t* secBl = L"ContextMenuBlacklist";
@@ -566,6 +583,15 @@ void Config::Save() {
     }
     out << L"\r\n";
 
+    // Search History
+    out << L"[SearchHistory]\r\n";
+    size_t shWriteCount = (std::min)(searchHistory.size(), kMaxSearchHistory);
+    out << L"Count=" << shWriteCount << L"\r\n";
+    for (size_t i = 0; i < shWriteCount; ++i) {
+        out << L"Item" << i << L"=" << searchHistory[i] << L"\r\n";
+    }
+    out << L"\r\n";
+
     // Context Menu Blacklist
     out << L"[ContextMenuBlacklist]\r\n";
     out << L"Count=" << contextMenuBlacklist.size() << L"\r\n";
@@ -685,17 +711,58 @@ void Config::Save() {
     out << L"Count=" << fvIdx << L"\r\n";
 
     std::wstring content = out.str();
-    HANDLE hFile = CreateFileW(m_iniPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+    std::wstring tmpPath = m_iniPath + L".tmp";
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile != INVALID_HANDLE_VALUE) {
         unsigned char bom[2] = { 0xFF, 0xFE }; // UTF-16LE BOM
         DWORD written = 0;
-        WriteFile(hFile, bom, 2, &written, nullptr);
-        WriteFile(hFile, content.data(), (DWORD)(content.size() * sizeof(wchar_t)), &written, nullptr);
+        DWORD bodyBytes = (DWORD)(content.size() * sizeof(wchar_t));
+        bool ok = WriteFile(hFile, bom, 2, &written, nullptr) && written == 2;
+        if (ok && bodyBytes > 0) {
+            ok = WriteFile(hFile, content.data(), bodyBytes, &written, nullptr) && written == bodyBytes;
+        }
+        if (ok) {
+            FlushFileBuffers(hFile);
+        }
         CloseHandle(hFile);
+        if (ok) {
+            MoveFileExW(tmpPath.c_str(), m_iniPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        } else {
+            DeleteFileW(tmpPath.c_str());
+        }
     }
     // Flush Windows internal INI cache
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, m_iniPath.c_str());
+}
+
+bool Config::AddSearchHistory(const std::wstring& query) {
+    size_t start = query.find_first_not_of(L" \t\r\n");
+    if (start == std::wstring::npos) return false;
+    size_t end = query.find_last_not_of(L" \t\r\n");
+    std::wstring trimmed = query.substr(start, end - start + 1);
+    if (trimmed.empty()) return false;
+    if (trimmed.size() > 250) trimmed.resize(250);
+
+    // No change needed if already at the very top (exact match)
+    if (!searchHistory.empty() && searchHistory.front() == trimmed) {
+        return false;
+    }
+
+    auto it = std::find_if(searchHistory.begin(), searchHistory.end(),
+        [&](const std::wstring& e) { return _wcsicmp(e.c_str(), trimmed.c_str()) == 0; });
+    if (it != searchHistory.end()) {
+        searchHistory.erase(it);
+    }
+    searchHistory.insert(searchHistory.begin(), std::move(trimmed));
+    if (searchHistory.size() > kMaxSearchHistory) {
+        searchHistory.resize(kMaxSearchHistory);
+    }
+    return true;
+}
+
+void Config::ClearSearchHistory() {
+    searchHistory.clear();
 }
 
 void Config::InitDefaultQuickAccess() {

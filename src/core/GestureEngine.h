@@ -66,8 +66,10 @@ public:
     void OnRButtonDown(HWND hwnd, int x, int y);
     bool OnMouseMove(HWND hwnd, int x, int y, bool isRButtonDown);
     bool OnRButtonUp(HWND hwnd, int x, int y, GestureAction& outAction);
+    void Cancel(HWND hwnd, bool releaseCapture = true);
 
     bool IsGestureActive() const { return m_isDragging; }
+    bool IsTracking() const { return m_isRDown || m_isDragging; }
     std::wstring GetCurrentGestureName() const;
 
 private:

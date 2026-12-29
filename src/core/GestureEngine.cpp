@@ -40,7 +40,10 @@ static LRESULT CALLBACK GestureHudWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         HGDIOBJ oldFont = SelectObject(hdc, hFont);
 
-        DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        RECT rcText = rc;
+        rcText.left += 10;
+        rcText.right -= 10;
+        DrawTextW(hdc, text, -1, &rcText, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         SelectObject(hdc, oldFont);
         DeleteObject(hFont);
@@ -70,14 +73,38 @@ void GestureEngine::Attach(HWND hTargetWnd) {
 }
 
 void GestureEngine::Detach() {
-    HideHud();
+    Cancel(m_hTargetWnd, true);
     m_hTargetWnd = nullptr;
+}
+
+void GestureEngine::Cancel(HWND hwnd, bool releaseCapture) {
+    bool wasDragging = m_isDragging;
+    bool wasTracking = m_isRDown || m_isDragging;
+    m_isRDown = false;
+    m_isDragging = false;
+    m_gestureCode.clear();
+    m_points.clear();
+
+    if (releaseCapture && hwnd && GetCapture() == hwnd) {
+        ReleaseCapture();
+    }
+    HideHud();
+
+    if (wasDragging || wasTracking) {
+        HWND hTarget = m_hTargetWnd ? m_hTargetWnd : hwnd;
+        if (hTarget && IsWindow(hTarget)) {
+            InvalidateRect(hTarget, nullptr, TRUE);
+        }
+    }
 }
 
 void GestureEngine::OnRButtonDown(HWND hwnd, int x, int y) {
     if (!Config::Get().gesturesEnabled) {
         m_isRDown = false;
         return;
+    }
+    if (m_isRDown || m_isDragging) {
+        Cancel(hwnd, true);
     }
     m_isRDown = true;
     m_isDragging = false;
@@ -89,7 +116,14 @@ void GestureEngine::OnRButtonDown(HWND hwnd, int x, int y) {
 }
 
 bool GestureEngine::OnMouseMove(HWND hwnd, int x, int y, bool isRButtonDown) {
-    if (!m_isRDown && !isRButtonDown) {
+    // Self-heal if WM_RBUTTONUP was swallowed by a screenshot overlay, Alt+Tab, or UAC prompt.
+    if (!isRButtonDown) {
+        if (m_isRDown || m_isDragging) {
+            Cancel(hwnd, true);
+        }
+        return false;
+    }
+    if (!m_isRDown) {
         return false;
     }
 
@@ -140,11 +174,16 @@ bool GestureEngine::OnRButtonUp(HWND hwnd, int x, int y, GestureAction& outActio
 
     if (m_isDragging) {
         m_isDragging = false;
-        ReleaseCapture();
+        // Clear state before ReleaseCapture() so synchronous WM_CAPTURECHANGED is a no-op.
+        if (GetCapture() == hwnd) {
+            ReleaseCapture();
+        }
         HideHud();
 
         HWND hTarget = m_hTargetWnd ? m_hTargetWnd : hwnd;
-        InvalidateRect(hTarget, nullptr, TRUE);
+        if (hTarget && IsWindow(hTarget)) {
+            InvalidateRect(hTarget, nullptr, TRUE);
+        }
 
         outAction = MatchGesture();
         m_gestureCode.clear();

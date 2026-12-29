@@ -266,6 +266,10 @@ public:
     int tabDoubleClickAction = 0; // 0: Close, 1: Refresh, 2: Toggle Pin, 3: Do Nothing
     bool autoExpandTree = true;
     bool searchSubfoldersDefault = false;
+    static constexpr size_t kMaxSearchHistory = 10;
+    std::vector<std::wstring> searchHistory;
+    bool AddSearchHistory(const std::wstring& query);
+    void ClearSearchHistory();
 
     // Window Actions (窗口动作)
     TargetActionConfig actionTree;

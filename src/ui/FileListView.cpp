@@ -1743,6 +1743,10 @@ void FileListView::SetFilter(const std::wstring& query, bool subfolders, bool ma
         return;
     }
 
+    std::vector<std::wstring> savedSelected;
+    std::wstring savedFocused;
+    CaptureSelectionPaths(savedSelected, savedFocused);
+
     m_filterQuery = query;
     if (subfolders && !query.empty() && m_currentPath != L"This PC" && m_currentPath != L"此电脑") {
         m_allItems.clear();
@@ -1754,7 +1758,12 @@ void FileListView::SetFilter(const std::wstring& query, bool subfolders, bool ma
         if (m_allItems.empty()) {
             Refresh();
         } else {
+            SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
             ApplyFilter();
+            RestoreSelectionPaths(savedSelected, savedFocused);
+            SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            NotifyStatus();
         }
     }
 }
@@ -1875,12 +1884,72 @@ void FileListView::SortItems() {
         [this](const NeoShellItem& a, const NeoShellItem& b) {
             return CompareShellItems(a, b, m_sortCol, m_sortAsc, m_foldersFirst);
         });
+    m_pathIndexDirty = true;
+}
+
+void FileListView::CaptureSelectionPaths(std::vector<std::wstring>& outSelected, std::wstring& outFocused) const {
+    outSelected.clear();
+    outFocused.clear();
+    if (!m_hwnd) return;
+    int sel = -1;
+    while ((sel = ListView_GetNextItem(m_hwnd, sel, LVNI_SELECTED)) != -1) {
+        if (sel >= 0 && sel < (int)m_filteredIndices.size()) {
+            int idx = m_filteredIndices[sel];
+            if (idx >= 0 && idx < (int)m_allItems.size()) {
+                outSelected.push_back(m_allItems[idx].fullPath);
+            }
+        }
+    }
+    int foc = ListView_GetNextItem(m_hwnd, -1, LVNI_FOCUSED);
+    if (foc >= 0 && foc < (int)m_filteredIndices.size()) {
+        int idx = m_filteredIndices[foc];
+        if (idx >= 0 && idx < (int)m_allItems.size()) {
+            outFocused = m_allItems[idx].fullPath;
+        }
+    }
+}
+
+void FileListView::RestoreSelectionPaths(const std::vector<std::wstring>& savedSelected, const std::wstring& savedFocused) {
+    if (!m_hwnd) return;
+    // Always clear stale row-index selection first so virtual list items NEVER shift selection to another file!
+    ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    if (savedSelected.empty() && savedFocused.empty()) return;
+
+    int firstSelected = -1;
+    for (int row = 0; row < (int)m_filteredIndices.size(); ++row) {
+        int idx = m_filteredIndices[row];
+        if (idx < 0 || idx >= (int)m_allItems.size()) continue;
+        const std::wstring& fp = m_allItems[idx].fullPath;
+        UINT state = 0;
+        for (const auto& sp : savedSelected) {
+            if (_wcsicmp(fp.c_str(), sp.c_str()) == 0) {
+                state |= LVIS_SELECTED;
+                if (firstSelected < 0) firstSelected = row;
+                break;
+            }
+        }
+        if (!savedFocused.empty() && _wcsicmp(fp.c_str(), savedFocused.c_str()) == 0) {
+            state |= LVIS_FOCUSED;
+        }
+        if (state != 0) {
+            ListView_SetItemState(m_hwnd, row, state, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+    }
 }
 
 void FileListView::ReSort() {
+    std::vector<std::wstring> savedSelected;
+    std::wstring savedFocused;
+    CaptureSelectionPaths(savedSelected, savedFocused);
+
+    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
     SortItems();
     ApplyFilter();
+    RestoreSelectionPaths(savedSelected, savedFocused);
+    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
     UpdateHeaderSortArrow();
+    NotifyStatus();
 }
 
 void FileListView::SetViewMode(int mode, bool deferLoad) {
@@ -2515,25 +2584,43 @@ void FileListView::PasteShortcut() {
 }
 
 void FileListView::SetSort(SortColumn col, bool ascending) {
+    std::vector<std::wstring> savedSelected;
+    std::wstring savedFocused;
+    CaptureSelectionPaths(savedSelected, savedFocused);
+
     m_sortCol = col;
     m_sortAsc = ascending;
     if (!m_currentPath.empty()) {
         Config::Get().SetFolderSort(m_currentPath, (int)m_sortCol, m_sortAsc);
     }
+    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
     SortItems();
     ApplyFilter();
+    RestoreSelectionPaths(savedSelected, savedFocused);
+    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
     UpdateHeaderSortArrow();
+    NotifyStatus();
 }
 
 void FileListView::SetFoldersFirst(bool foldersFirst) {
+    std::vector<std::wstring> savedSelected;
+    std::wstring savedFocused;
+    CaptureSelectionPaths(savedSelected, savedFocused);
+
     m_foldersFirst = foldersFirst;
     Config::Get().foldersFirst = foldersFirst;
     if (!m_currentPath.empty()) {
         Config::Get().SetFolderFoldersFirst(m_currentPath, foldersFirst);
     }
     Config::Get().Save();
+    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
     SortItems();
     ApplyFilter();
+    RestoreSelectionPaths(savedSelected, savedFocused);
+    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+    NotifyStatus();
 }
 
 void FileListView::DeleteSelected(bool permanent) {
@@ -3043,14 +3130,26 @@ void FileListView::SelectItemByPath(const std::wstring& path) {
 
 void FileListView::OnFolderSizeReady(FolderSizeResult* pRes) {
     if (!pRes) return;
-    for (size_t i = 0; i < m_allItems.size(); ++i) {
-        if (m_allItems[i].fullPath == pRes->folderPath) {
-            m_allItems[i].size = pRes->totalSize;
-            m_allItems[i].isSizeCalculated = true;
-            m_allItems[i].cachedSizeValid = false;
-            InvalidateRect(m_hwnd, nullptr, FALSE);
-            NotifyStatus();
-            break;
+    if (m_pathIndexDirty) {
+        m_pathToItemIndex.clear();
+        m_pathToItemIndex.reserve(m_allItems.size());
+        for (size_t i = 0; i < m_allItems.size(); ++i) {
+            if (m_allItems[i].isFolder && !m_allItems[i].isDrive) {
+                m_pathToItemIndex[m_allItems[i].fullPath] = i;
+            }
+        }
+        m_pathIndexDirty = false;
+    }
+    auto it = m_pathToItemIndex.find(pRes->folderPath);
+    if (it != m_pathToItemIndex.end() && it->second < m_allItems.size() &&
+        m_allItems[it->second].fullPath == pRes->folderPath) {
+        NeoShellItem& item = m_allItems[it->second];
+        item.size = pRes->totalSize;
+        item.isSizeCalculated = true;
+        item.cachedSizeValid = false;
+        if (!m_statusFlushPending && m_hwnd) {
+            m_statusFlushPending = true;
+            SetTimer(m_hwnd, 709, 120, nullptr);
         }
     }
     delete pRes;
@@ -3707,6 +3806,9 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
+        if (pThis && pThis->m_gesture.IsTracking()) {
+            pThis->m_gesture.Cancel(hwnd, true);
+        }
 
         if (pThis && (pThis->m_viewMode == 1 || pThis->m_viewMode == 2 || pThis->m_viewMode == 3)) {
             pThis->KillRenameTimer();
@@ -4136,7 +4238,16 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         }
         break;
     }
+    case WM_CANCELMODE: {
+        if (pThis && pThis->m_gesture.IsTracking()) {
+            pThis->m_gesture.Cancel(hwnd, true);
+        }
+        break;
+    }
     case WM_CAPTURECHANGED: {
+        if (pThis && pThis->m_gesture.IsTracking()) {
+            pThis->m_gesture.Cancel(hwnd, false);
+        }
         if (pThis && pThis->m_iconDragPending) {
             pThis->m_iconDragPending = false;
             pThis->m_iconDragDeselectOthersOnUp = false;
@@ -4443,6 +4554,15 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
             }
             return 0;
         }
+        if (wParam == 709) {
+            KillTimer(hwnd, 709);
+            if (pThis) {
+                pThis->m_statusFlushPending = false;
+                InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
+                pThis->NotifyStatus();
+            }
+            return 0;
+        }
         if (wParam == 707) {
             KillTimer(hwnd, 707);
             if (pThis) {
@@ -4459,17 +4579,28 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                 pThis->m_pendingRefreshAfterRename = true;
                 return 0;
             }
+            if (wParam == 703 && pThis) {
+                pThis->m_lastDirChangeRefreshTick = GetTickCount64();
+            }
             pThis->Refresh();
             return 0;
         }
         break;
     }
-    case FileListView::WM_NOTIFY_DIR_CHANGED:
-        // Debounce directory change notifications so rapid file operations (copying/extracting)
-        // do not trigger repeated Refresh() storm
+    case FileListView::WM_NOTIFY_DIR_CHANGED: {
+        // Debounce + rate-limit directory change notifications (min 1000ms cooldown)
+        // so sustained downloads, extracts, or copies do not thrash the UI thread.
+        DWORD delay = 350;
+        if (pThis && pThis->m_lastDirChangeRefreshTick != 0) {
+            ULONGLONG elapsed = GetTickCount64() - pThis->m_lastDirChangeRefreshTick;
+            if (elapsed < 1000) {
+                delay = (std::max)(delay, (DWORD)(1000 - elapsed));
+            }
+        }
         KillTimer(hwnd, 703);
-        SetTimer(hwnd, 703, 200, nullptr);
+        SetTimer(hwnd, 703, delay, nullptr);
         return 0;
+    }
     case FileListView::WM_NOTIFY_FOLDER_SIZE:
         pThis->OnFolderSizeReady((FolderSizeResult*)lParam);
         return 0;
@@ -4486,6 +4617,7 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     pThis->m_allItems.push_back(std::move(item));
                     pThis->m_filteredIndices.push_back((int)startIdx++);
                 }
+                pThis->m_pathIndexDirty = true;
                 if (!pThis->m_searchFlushPending) {
                     pThis->m_searchFlushPending = true;
                     SetTimer(hwnd, 707, 80, nullptr);
@@ -4497,11 +4629,24 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
     }
     case FileListView::WM_SEARCH_COMPLETE: {
         int searchGen = (int)wParam;
+        int totalFound = (int)lParam;
         if (pThis && searchGen == pThis->m_searchGeneration) {
             KillTimer(hwnd, 707);
             pThis->m_searchFlushPending = false;
+            std::vector<std::wstring> savedSelected;
+            std::wstring savedFocused;
+            pThis->CaptureSelectionPaths(savedSelected, savedFocused);
             pThis->SortItems();
             pThis->ApplyFilter();
+            pThis->RestoreSelectionPaths(savedSelected, savedFocused);
+            pThis->NotifyStatus();
+            if (totalFound >= 2000 && pThis->onStatusText) {
+                pThis->onStatusText(I18n::Get().Pick(
+                    L"已达到 2000 条搜索结果上限，请缩小关键词范围",
+                    L"已達到 2000 筆搜尋結果上限，請縮小關鍵字範圍",
+                    L"Showing first 2000 search results. Narrow your query for more.",
+                    L"検索結果が上限の 2000 件に達しました。条件を絞ってください。"));
+            }
         }
         return 0;
     }
@@ -5585,127 +5730,7 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
         }
         break;
     }
-    case FileListView::WM_NOTIFY_DIR_CHANGED:
-        KillTimer(pThis->m_hwnd, 703);
-        SetTimer(pThis->m_hwnd, 703, 200, nullptr);
-        break;
-
-    case FileListView::WM_NOTIFY_FOLDER_SIZE:
-        pThis->OnFolderSizeReady((FolderSizeResult*)lParam);
-        break;
-    case FileListView::WM_SEARCH_BATCH: {
-        auto* pBatch = (std::vector<NeoShellItem>*)lParam;
-        int searchGen = (int)wParam;
-        if (pBatch) {
-            if (pThis && searchGen == pThis->m_searchGeneration) {
-                size_t startIdx = pThis->m_allItems.size();
-                pThis->m_allItems.reserve(startIdx + pBatch->size());
-                pThis->m_filteredIndices.reserve(pThis->m_filteredIndices.size() + pBatch->size());
-                for (auto& item : *pBatch) {
-                    if (!item.isFolder || item.isDrive) pThis->m_contentHasCol2 = true;
-                    pThis->m_allItems.push_back(std::move(item));
-                    pThis->m_filteredIndices.push_back((int)startIdx++);
-                }
-                if (!pThis->m_searchFlushPending) {
-                    pThis->m_searchFlushPending = true;
-                    SetTimer(pThis->m_hwnd, 707, 80, nullptr);
-                }
-            }
-            delete pBatch;
-        }
-        return 0;
-    }
-
-    case FileListView::WM_SEARCH_COMPLETE: {
-        int searchGen = (int)wParam;
-        if (pThis && searchGen == pThis->m_searchGeneration) {
-            KillTimer(pThis->m_hwnd, 707);
-            pThis->m_searchFlushPending = false;
-            pThis->SortItems();
-            pThis->ApplyFilter();
-        }
-        return 0;
-    }
-    case FileListView::WM_ASYNC_NAV_COMPLETE: {
-        auto* pResult = (FileListView::AsyncNavResult*)lParam;
-        if (pResult) {
-            if (pResult->generation == pThis->m_navGeneration && pResult->path == pThis->m_currentPath) {
-                KillTimer(pThis->m_hwnd, 706);
-                bool wasShowingCard = pThis->m_showNavLoadingCard;
-                pThis->m_isNavLoading = false;
-                pThis->m_showNavLoadingCard = false;
-                if (wasShowingCard) {
-                    InvalidateRect(pThis->m_hwnd, nullptr, TRUE);
-                }
-                if (pResult->success) {
-                    pThis->m_allItems = std::move(pResult->items);
-                    pThis->SortItems();
-                    pThis->UpdateHeaderSortArrow();
-                    ListView_SetItemCountEx(pThis->m_hwnd, 0, 0);
-                    ListView_SetItemState(pThis->m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-                    pThis->ApplyFilter();
-                    if (pThis->m_hasPendingRestore) {
-                        pThis->RestoreViewState(pThis->m_pendingRestoreState);
-                        pThis->m_hasPendingRestore = false;
-                    }
-                    if (!pThis->m_pendingSelectPath.empty()) {
-                        std::wstring target = pThis->m_pendingSelectPath;
-                        pThis->m_pendingSelectPath.clear();
-                        bool doRename = pThis->m_pendingRenameAfterSelect;
-                        pThis->m_pendingRenameAfterSelect = false;
-                        pThis->SelectItemByPath(target);
-                        if (doRename) pThis->StartRename();
-                    }
-                    pThis->NotifyStatus();
-                    pThis->m_watcher.Watch(pThis->m_currentPath, pThis->m_hwnd, WM_NOTIFY_DIR_CHANGED);
-                    if (pThis->m_calcFolderSize && pThis->m_currentPath != L"此电脑" && pThis->m_currentPath != L"This PC") {
-                        bool anyCached = false;
-                        for (auto& item : pThis->m_allItems) {
-                            if (item.isFolder && !item.isDrive) {
-                                uint64_t cachedSz = 0;
-                                if (FolderSizeCalculator::TryGetCachedSize(item.fullPath, item.modifiedTime, cachedSz)) {
-                                    item.size = cachedSz;
-                                    item.isSizeCalculated = true;
-                                    item.cachedSizeValid = false;
-                                    anyCached = true;
-                                } else {
-                                    pThis->m_calcSize.RequestFolderSize(item.fullPath, pThis->m_hwnd, WM_NOTIFY_FOLDER_SIZE, item.modifiedTime);
-                                }
-                            }
-                        }
-                        if (anyCached) pThis->NotifyStatus();
-                    }
-                    pThis->StartCustomIconLoader();
-                    pThis->StartThumbnailLoader();
-                } else {
-                    pThis->m_allItems.clear();
-                    pThis->ApplyFilter();
-                    if (pThis->onStatusText) {
-                        bool isVirt = ShellUtils::IsVirtualShellPath(pThis->m_currentPath);
-                        pThis->onStatusText(isVirt
-                            ? I18n::Get().Pick(L"无法访问便携设备（可能已断开连接）", L"無法存取可攜式裝置（可能已中斷連線）", L"Cannot access portable device (may be disconnected)", L"ポータブル デバイスにアクセスできません（切断された可能性があります）")
-                            : I18n::Get().Pick(L"无法访问路径（设备或网络可能已断开）", L"無法存取路徑（裝置或網路可能已中斷）", L"Cannot access path (device or network may be disconnected)", L"パスにアクセスできません（デバイスまたはネットワークが切断された可能性があります）"));
-                    }
-                }
-            }
-            delete pResult;
-        }
-        return 0;
-    }
-    case FileListView::WM_REFRESH_ICONS: {
-        int gen = (int)wParam;
-        if (pThis && pThis->m_iconNavGeneration && gen == pThis->m_iconNavGeneration->load()) {
-            InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
-        }
-        return 0;
-    }
-    case FileListView::WM_NOTIFY_THUMBNAIL_BATCH: {
-        int gen = (int)wParam;
-        if (pThis && pThis->m_thumbNavGeneration && gen == pThis->m_thumbNavGeneration->load()) {
-            InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
-        }
-        return 0;
-    }
+    // All async list messages are posted directly to m_hwnd (ListSubclassProc).
     }
 
     return DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -5745,5 +5770,14 @@ void FileListView::StartDragDrop(int itemIndex) {
     if (SUCCEEDED(hr) && dwEffect == DROPEFFECT_MOVE) {
         Refresh();
         SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, m_currentPath.c_str(), nullptr);
+    }
+    if (hr == DRAGDROP_S_DROP) {
+        POINT ptCursor = { 0 };
+        GetCursorPos(&ptCursor);
+        HWND hDropWnd = WindowFromPoint(ptCursor);
+        HWND hRoot = GetAncestor(m_hwnd, GA_ROOT);
+        if (hRoot && (!hDropWnd || GetAncestor(hDropWnd, GA_ROOT) != hRoot)) {
+            PostMessageW(hRoot, WM_APP + 210, 0, 0); // WM_QUICK_POPUP_AFTER_DROP
+        }
     }
 }

@@ -62,7 +62,7 @@ bool CompareShellItems(const NeoShellItem& a, const NeoShellItem& b, SortColumn 
         tb.HighPart = b.modifiedTime.dwHighDateTime;
         if (ta.QuadPart < tb.QuadPart) result = -1;
         else if (ta.QuadPart > tb.QuadPart) result = 1;
-        else result = 0;
+        else result = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
         break;
     }
     case SortColumn::Type:
@@ -76,7 +76,7 @@ bool CompareShellItems(const NeoShellItem& a, const NeoShellItem& b, SortColumn 
     case SortColumn::Size:
         if (a.size < b.size) result = -1;
         else if (a.size > b.size) result = 1;
-        else result = 0;
+        else result = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
         break;
     case SortColumn::DateCreated: {
         ULARGE_INTEGER ta, tb;
@@ -86,13 +86,13 @@ bool CompareShellItems(const NeoShellItem& a, const NeoShellItem& b, SortColumn 
         tb.HighPart = b.createdTime.dwHighDateTime;
         if (ta.QuadPart < tb.QuadPart) result = -1;
         else if (ta.QuadPart > tb.QuadPart) result = 1;
-        else result = 0;
+        else result = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
         break;
     }
     case SortColumn::Attributes:
         if (a.attributes < b.attributes) result = -1;
         else if (a.attributes > b.attributes) result = 1;
-        else result = 0;
+        else result = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
         break;
     case SortColumn::Authors:
         result = CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE,

@@ -1,4 +1,27 @@
 # NeoMDIE 更新日志
+## v1.2.5
+1. **修复排序/过滤后选中项漂移导致误删的风险**：
+   - `SetSort()`、`SetFoldersFirst()`、`ReSort()`、`SetFilter()` 及 `WM_SEARCH_COMPLETE` 在重排数据前按路径保存选中与焦点项，重排后先清空旧行号状态再按路径恢复，彻底杜绝虚拟列表排序/过滤后误删其他文件；
+   - `Size`、`DateModified`、`DateCreated`、`Attributes` 同值时增加自然文件名二次排序（`StrCmpLogicalW`），避免刷新后顺序跳动；
+2. **新增搜索栏最近 10 条持久化历史记录与 200ms 输入防抖**：
+   - 按回车、失焦（内容非空）或点选历史时自动去重并置顶保存（最多 10 条，写入 `NeoMDIE.ini` 的 `[SearchHistory]` 段）；
+   - 点击搜索栏左侧放大镜图标 🔍 或右侧设置按钮 ⚙ 均可快速调用或清空搜索历史；
+   - 搜索输入增加 `200ms` 定时器防抖，避免每敲一字就过滤或重启递归搜索；递归搜索达到 `2000` 条上限时在状态栏明确提示用户；
+3. **修复鼠标手势被截图快捷键中断后卡死**：
+   - 新增 `GestureEngine::Cancel()`，在 `WM_CAPTURECHANGED`、`WM_CANCELMODE`、窗口失焦（`WA_INACTIVE`）、左键点击及右键物理已松开时自动复位手势状态、释放捕获、隐藏 HUD 并清屏；
+   - HUD 提示框增加左右内边距与省略号截断，避免超长手势符号溢出边框；
+4. **优化全局呼出快捷键体验（不覆盖窗口记忆状态 + 拖放后自动隐藏）**：
+   - 保护呼出前窗口状态快照（`WM_EXITSIZEMOVE` 不再丢弃），避免呼出后临时移动/微调/关闭覆盖原有的最大化与尺寸记忆；标题栏最小化按钮改走 `SC_MINIMIZE`，最小化后按 `SC_RESTORE` 也能还原呼出前状态；
+   - 拖拽文件落点在 NeoMDIE 外部软件时自动隐藏呼出窗口；失焦后再次按全局快捷键也可直接收起，无需先点击激活窗口；
+5. **可靠性与性能优化**：
+   - `Config::Save()` 改为写临时文件 `.tmp` + `FlushFileBuffers` + `MoveFileExW` 原子替换，防止崩溃或断电导致配置文件清空；
+   - 修复 `ShellUtils::GetItemIconIndex()` 中 `s_specialInited` 初始化的数据竞争（改用 `std::call_once`）；
+   - `WM_NOTIFY_DIR_CHANGED` 增加 `350ms` 防抖与最短 `1000ms` 冷却节流，避免下载/解压/复制期间反复同步全量刷新；
+   - `OnFolderSizeReady()` 改用路径哈希表 O(1) 查找并合并 `120ms` 状态栏刷新，消除 O(n²) 性能开销；
+   - `DirectoryTree::PopulateChildren()` 乐观显示展开箭头，避免网络盘/大目录展开时在 UI 线程逐个枚举子目录卡顿；
+   - 清理 `ParentSubclassProc` 中 120 行重复且不再执行的异步消息死代码；
+   - `core_tests.cpp` 新增排序同值 tie-breaker 回归测试（共 61 项全部通过）。
+
 ## v1.2.4
 1. **修复原生右键菜单顺序错乱并恢复「重命名」项**：
    - 改为先以 `indexMenu = 0` 查询完整 Windows 原生菜单（对齐系统资源管理器），再将 NeoMDIE 自定义命令前置到顶部，彻底解决静态谓词插进 Bandizip 解压选项中间拆散分组的问题；

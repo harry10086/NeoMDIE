@@ -26,7 +26,13 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 
+    static const UINT_PTR TIMER_DEBOUNCE = 201;
+    void ScheduleFilterNotify();
+    void FlushFilterNotify();
     void ShowOptionsMenu();
+    void ShowHistoryMenu();
+    void RecordCurrentQuery();
+    void ApplyHistoryQuery(const std::wstring& query);
     void UpdateClearButton();
 
     HWND m_hwnd = nullptr;
