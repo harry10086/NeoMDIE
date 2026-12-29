@@ -21,9 +21,11 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+    static const UINT_PTR TIMER_PREVIEW_DEBOUNCE = 401;
     HWND m_hwnd = nullptr;
     PreviewHandlerHost m_host;
     std::wstring m_currentFile;
+    std::wstring m_pendingFile;
     bool m_hoverClose = false;
     RECT m_rcClose = { 0 };
 };

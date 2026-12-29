@@ -1,4 +1,24 @@
 # NeoMDIE 更新日志
+## v1.2.6
+1. **预览窗格增加防抖与 WIC 异步缩放解码**：
+   - 选中项变化时增加 `120ms` 切换防抖定时器，避免方向键快速浏览时反复解码；
+   - 图片解码移至后台线程并使用 `IWICBitmapScaler` 按预览区尺寸缩放（不放大原图，底部信息栏仍显示原始分辨率），配备独立取消标志、`m_imageGen` 代次校验及 `PostMessageW` 失败安全释放；
+2. **扩展脚本（`ScriptEngine`）异步执行与可取消**：
+   - `cscript.exe` 管道读取移入可跟踪、可 `join` 的后台工作线程（无 `detach`），采用 `PeekNamedPipe` 非阻塞轮询并限制输出上限为 `2 MB`（超出自动标注截断）；
+   - 窗口关闭/析构时调用 `Shutdown()` 置取消标志、终止未退出子进程并确定性 `join`；执行结果通过 `WM_SCRIPT_RESULT` 投递回 UI 线程记录日志、弹出提示并刷新当前活动窗格；
+3. **本地目录刷新（`FileListView::Refresh`）异步化**：
+   - 本地目录刷新复用 `WM_ASYNC_NAV_COMPLETE` 在可跟踪、可 `join` 的后台线程中执行枚举（析构时统一 `join`），不再阻塞 UI 线程；
+   - 使用 `RedrawGuard`（RAII）保护 `WM_SETREDRAW` 开关，完整保留滚动位置、选中/焦点项与待重命名状态，本地刷新失败时保持原有回退上级目录/「此电脑」逻辑，且不重启已在监听的 `FileSystemWatcher`；
+   - 新建 TXT / Markdown / CSV / RTF 统一改为异步安全的 `QueueSelectAndRename() + Refresh()`（与新建文件夹一致）；
+4. **修复进入子目录后返回上级定位偏移或跳回顶部**：
+   - `GoUp()` 历史路径查找改为大小写不敏感匹配；
+   - 详细信息视图的 `RestoreViewState()` 与 `SelectItemByPath()` 改用绝对 `EnsureVisible(last) + EnsureVisible(desiredTop)`（解决 `WM_SETREDRAW(FALSE)` 期间相对 `ListView_Scroll` 失效的问题），目标项不可见时自动居中显示而非贴在底部；
+5. **视图边距、深色竖线对齐与详细信息滚动条体验优化**：
+   - 「小图标」「列表」「平铺」视图统一采用舒适的内边距（左 `12px`、上 `10px`）；「详细信息」视图移除 `MultiPaneContainer` 的 `borderPad = 1` 四周缝隙并保持表头边缘齐平，改用第 0 列 `iIndent = 1` 与表头文字 `18px` 缩进对齐提供左侧留白；
+   - 主窗口目录树/预览栏分隔条改为背景色填充 + `1px` 细分隔线（保留 `5px` 拖拽热区）；
+   - 修复深色模式下 Windows `DarkMode_Explorer` 列竖线亮边（`rcItem.right - 2`）与表头分隔线（`rcItem.right - 1`）错位 `1px` 的问题；
+   - 详细信息视图右侧滚动条改为从表头底线以下开始的双缓冲绘制与交互（底层仍复用原生 `WS_VSCROLL` 滚动范围、滚轮与键盘导航），上下对称留出箭头间距避免顶到表头栏；拖拽期间滑块 1:1 逐像素平滑跟随鼠标（四舍五入映射行号，首尾精确贴合），悬停/拖拽时展开并显示上下箭头，存在横向滚动条时自动止于交界方框上方。
+
 ## v1.2.5
 1. **修复排序/过滤后选中项漂移导致误删的风险**：
    - `SetSort()`、`SetFoldersFirst()`、`ReSort()`、`SetFilter()` 及 `WM_SEARCH_COMPLETE` 在重排数据前按路径保存选中与焦点项，重排后先清空旧行号状态再按路径恢复，彻底杜绝虚拟列表排序/过滤后误删其他文件；

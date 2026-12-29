@@ -353,6 +353,7 @@ FileListView::~FileListView() {
         m_hFontRowMetric = nullptr;
     }
     CancelSearch();
+    ReapLocalRefreshJobs(true);
     if (m_pDropTarget && m_hwnd) {
         RevokeDragDrop(m_hwnd);
         m_pDropTarget->Release();
@@ -983,9 +984,12 @@ LRESULT CALLBACK FileListView::HeaderSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                 RECT rcItem;
                 if (!Header_GetItemRect(hwnd, i, &rcItem)) continue;
 
-                // Column divider
-                MoveToEx(memDC, rcItem.right - 1, rcItem.top + 3, nullptr);
-                LineTo(memDC, rcItem.right - 1, rcItem.bottom - 3);
+                // Column divider: in dark mode uxtheme's Explorer/DarkMode_Explorer draws the
+                // bright vertical highlight at rcItem.right - 2 (shadow at -1), so align the
+                // header divider to the same X coordinate for a straight line top-to-bottom.
+                int divX = isDark ? (rcItem.right - 2) : (rcItem.right - 1);
+                MoveToEx(memDC, divX, rcItem.top + 3, nullptr);
+                LineTo(memDC, divX, rcItem.bottom - 3);
 
                 wchar_t text[256] = { 0 };
                 HDITEMW hdi = { sizeof(hdi) };
@@ -994,7 +998,13 @@ LRESULT CALLBACK FileListView::HeaderSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                 hdi.cchTextMax = 256;
                 if (Header_GetItem(hwnd, i, &hdi)) {
                     RECT rcText = rcItem;
-                    rcText.left += Theme::Get().Scale(6, hwnd);
+                    if (i == 0 && !Config::Get().showItemCheckBoxes) {
+                        // Match Details row iIndent=1 so "名称" aligns right above the folder icon
+                        // while the header bar itself stays flush edge-to-edge!
+                        rcText.left += Theme::Get().Scale(18, hwnd);
+                    } else {
+                        rcText.left += Theme::Get().Scale(6, hwnd);
+                    }
                     rcText.right -= Theme::Get().Scale(6, hwnd);
 
                     // Master checkbox for Column 0
@@ -1519,6 +1529,19 @@ bool FileListView::NavigateTo(const std::wstring& path, bool recordHistory, cons
     return true;
 }
 
+void FileListView::ReapLocalRefreshJobs(bool joinAll) {
+    for (auto it = m_localRefreshJobs.begin(); it != m_localRefreshJobs.end(); ) {
+        if (*it && (joinAll || (*it)->done.load())) {
+            if ((*it)->worker.joinable()) {
+                (*it)->worker.join();
+            }
+            it = m_localRefreshJobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void FileListView::Refresh() {
     PaneViewState savedState = GetViewState();
     std::vector<std::wstring> savedSelectedPaths;
@@ -1579,7 +1602,13 @@ void FileListView::Refresh() {
             HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             std::vector<NeoShellItem> items;
             bool ok = ShellUtils::EnumerateDirectory(path, showHidden, items, hideDot);
-            auto* pRes = new AsyncNavResult{ gen, path, ok, std::move(items) };
+            auto* pRes = new AsyncNavResult();
+            pRes->generation = gen;
+            pRes->path = path;
+            pRes->success = ok;
+            pRes->isRefresh = true;
+            pRes->isSlowPath = true;
+            pRes->items = std::move(items);
             if (!PostMessageW(hwnd, WM_ASYNC_NAV_COMPLETE, 0, (LPARAM)pRes)) {
                 delete pRes;
             }
@@ -1590,88 +1619,37 @@ void FileListView::Refresh() {
         return;
     }
 
-    std::vector<NeoShellItem> items;
-    if (!ShellUtils::EnumerateDirectory(m_currentPath, m_showHidden, items, m_hideDotFiles)) {
-        if (m_currentPath != L"This PC" && m_currentPath != L"此电脑" && m_currentPath != L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
-            std::wstring parent = ShellUtils::GetParentPath(m_currentPath);
-            if (parent.empty() || !ShellUtils::IsValidDirectory(parent)) {
-                NavigateTo(L"This PC", true);
-            } else {
-                NavigateTo(parent, true);
-            }
+    // Async local directory refresh (reuses WM_ASYNC_NAV_COMPLETE with a tracked joinable thread)
+    ReapLocalRefreshJobs(false);
+    int gen = ++m_navGeneration;
+    auto job = std::make_unique<LocalRefreshJob>();
+    LocalRefreshJob* pJob = job.get();
+    job->worker = std::thread([pJob, hwnd = m_hwnd, path = m_currentPath, showHidden = m_showHidden, hideDot = m_hideDotFiles, gen,
+                               savedState = std::move(savedState),
+                               savedSelectedPaths = std::move(savedSelectedPaths),
+                               savedFocusedPath = std::move(savedFocusedPath)]() mutable {
+        HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        std::vector<NeoShellItem> items;
+        bool ok = ShellUtils::EnumerateDirectory(path, showHidden, items, hideDot);
+        auto* pRes = new AsyncNavResult();
+        pRes->generation = gen;
+        pRes->path = std::move(path);
+        pRes->success = ok;
+        pRes->isRefresh = true;
+        pRes->isSlowPath = false;
+        pRes->savedState = std::move(savedState);
+        pRes->savedSelectedPaths = std::move(savedSelectedPaths);
+        pRes->savedFocusedPath = std::move(savedFocusedPath);
+        pRes->items = std::move(items);
+        if (!PostMessageW(hwnd, WM_ASYNC_NAV_COMPLETE, 0, (LPARAM)pRes)) {
+            delete pRes;
         }
-        return;
-    }
-
-    m_allItems = std::move(items);
-    SortItems();
-
-    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
-    // Reset item count to 0 first to force SysListView32 to flush all cached row visuals
-    ListView_SetItemCountEx(m_hwnd, 0, 0);
-    ListView_SetItemState(m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-    ApplyFilter();
-    ValidateRect(m_hwnd, nullptr);
-    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
-
-    SendMessageW(m_hwnd, WM_SETREDRAW, FALSE, 0);
-    RestoreViewState(savedState);
-    bool doPendingRename = false;
-    if (!m_pendingSelectPath.empty()) {
-        std::wstring target = m_pendingSelectPath;
-        m_pendingSelectPath.clear();
-        doPendingRename = m_pendingRenameAfterSelect;
-        m_pendingRenameAfterSelect = false;
-        SelectItemByPath(target);
-    } else if (!savedSelectedPaths.empty() || !savedFocusedPath.empty()) {
-        for (int row = 0; row < (int)m_filteredIndices.size(); ++row) {
-            int idx = m_filteredIndices[row];
-            if (idx < 0 || idx >= (int)m_allItems.size()) continue;
-            const std::wstring& fp = m_allItems[idx].fullPath;
-            UINT state = 0;
-            for (const auto& sp : savedSelectedPaths) {
-                if (_wcsicmp(fp.c_str(), sp.c_str()) == 0) {
-                    state |= LVIS_SELECTED;
-                    break;
-                }
-            }
-            if (!savedFocusedPath.empty() && _wcsicmp(fp.c_str(), savedFocusedPath.c_str()) == 0) {
-                state |= LVIS_FOCUSED;
-            }
-            if (state != 0) {
-                ListView_SetItemState(m_hwnd, row, state, LVIS_SELECTED | LVIS_FOCUSED);
-            }
+        if (SUCCEEDED(hrCom)) {
+            CoUninitialize();
         }
-    }
-    SendMessageW(m_hwnd, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(m_hwnd, nullptr, FALSE);
-    NotifyStatus();
-    if (doPendingRename) {
-        StartRename();
-    }
-
-    m_watcher.Watch(m_currentPath, m_hwnd, WM_NOTIFY_DIR_CHANGED);
-
-    if (m_calcFolderSize && m_currentPath != L"此电脑" && m_currentPath != L"This PC" && m_currentPath != L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
-        bool anyCached = false;
-        for (auto& item : m_allItems) {
-            if (item.isFolder && !item.isDrive) {
-                uint64_t cachedSz = 0;
-                if (FolderSizeCalculator::TryGetCachedSize(item.fullPath, item.modifiedTime, cachedSz)) {
-                    item.size = cachedSz;
-                    item.isSizeCalculated = true;
-                    item.cachedSizeValid = false;
-                    anyCached = true;
-                } else {
-                    m_calcSize.RequestFolderSize(item.fullPath, m_hwnd, WM_NOTIFY_FOLDER_SIZE, item.modifiedTime);
-                }
-            }
-        }
-        if (anyCached) NotifyStatus();
-    }
-
-    StartCustomIconLoader();
-    StartThumbnailLoader();
+        pJob->done.store(true);
+    });
+    m_localRefreshJobs.push_back(std::move(job));
 }
 
 void FileListView::GoBack() {
@@ -1705,12 +1683,12 @@ void FileListView::GoUp() {
         m_historyStates[m_historyIndex] = GetViewState();
     }
 
-    // Check if parent path was recorded previously in history
+    // Check if parent path was recorded previously in history (case-insensitive)
     std::wstring normParent = Util::NormalizePath(parent);
     const PaneViewState* pFoundState = nullptr;
     PaneViewState foundState;
     for (int i = m_historyIndex - 1; i >= 0; --i) {
-        if (i < (int)m_history.size() && Util::NormalizePath(m_history[i]) == normParent) {
+        if (i < (int)m_history.size() && _wcsicmp(Util::NormalizePath(m_history[i]).c_str(), normParent.c_str()) == 0) {
             foundState = m_historyStates[i];
             pFoundState = &foundState;
             break;
@@ -2448,33 +2426,26 @@ void FileListView::RestoreViewState(const PaneViewState& state) {
     if (totalCount > 0) {
         targetTopRow = std::clamp(targetTopRow, 0, totalCount - 1);
         if (m_viewMode == 0) {
-            // Details view (vertical report scrolling)
-            if (state.scrollPosY >= 0) {
-                int curY = GetScrollPos(m_hwnd, SB_VERT);
-                int dy = state.scrollPosY - curY;
-                if (dy != 0) {
-                    RECT rcItem = { 0 };
-                    int rowH = ListView_GetItemRect(m_hwnd, 0, &rcItem, LVIR_BOUNDS) ? (rcItem.bottom - rcItem.top) : 0;
-                    if (rowH <= 0) rowH = Theme::Get().Scale(22, m_hwnd);
-                    ListView_Scroll(m_hwnd, 0, dy * rowH);
-                }
-            } else if (targetTopRow > 0) {
+            // Details view (vertical report scrolling):
+            // NEVER use relative ListView_Scroll while WM_SETREDRAW is FALSE (ListView_GetTopIndex
+            // is stale until redraw resumes). Use absolute EnsureVisible(last) + EnsureVisible(top)!
+            int desiredTop = -1;
+            if (!state.topItemPath.empty() && targetTopRow >= 0) {
+                desiredTop = targetTopRow;
+            } else if (state.scrollPosY >= 0) {
+                desiredTop = std::clamp(state.scrollPosY, 0, totalCount - 1);
+            } else if (targetTopRow >= 0) {
+                desiredTop = targetTopRow;
+            }
+            if (desiredTop >= 0) {
+                desiredTop = std::clamp(desiredTop, 0, totalCount - 1);
                 ListView_EnsureVisible(m_hwnd, totalCount - 1, FALSE);
-                ListView_EnsureVisible(m_hwnd, targetTopRow, FALSE);
-
-                int currentTop = ListView_GetTopIndex(m_hwnd);
-                int delta = targetTopRow - currentTop;
-                if (delta != 0) {
-                    RECT rcItem = { 0 };
-                    if (ListView_GetItemRect(m_hwnd, 0, &rcItem, LVIR_BOUNDS)) {
-                        int rowH = rcItem.bottom - rcItem.top;
-                        if (rowH > 0) {
-                            ListView_Scroll(m_hwnd, 0, delta * rowH);
-                        }
-                    }
-                }
+                ListView_EnsureVisible(m_hwnd, desiredTop, FALSE);
             } else if (focusedRow >= 0) {
-                ListView_EnsureVisible(m_hwnd, focusedRow, FALSE);
+                int perPage = (std::max)(1, ListView_GetCountPerPage(m_hwnd));
+                int centeredTop = std::clamp(focusedRow - perPage / 2, 0, totalCount - 1);
+                ListView_EnsureVisible(m_hwnd, totalCount - 1, FALSE);
+                ListView_EnsureVisible(m_hwnd, centeredTop, FALSE);
             } else {
                 ListView_EnsureVisible(m_hwnd, 0, FALSE);
             }
@@ -2763,8 +2734,12 @@ void FileListView::UpdateLayout(int x, int y, int width, int height) {
     m_layoutW = width;
     m_layoutH = height;
     if (m_hwnd) {
-        int topPad = (m_viewMode == 5) ? Theme::Get().Scale(8, m_hwnd) : 0;
-        int leftPad = (m_viewMode == 5) ? Theme::Get().Scale(8, m_hwnd) : 0;
+        // Details view (0) stays flush (0,0) so its header bar aligns edge-to-edge cleanly
+        // (left gutter is added inside column 0 via iIndent + header text offset).
+        // Headerless views: Small Icons (4), List (5), and Tiles (6) get comfortable padding.
+        bool isPaddedView = (m_viewMode == 4 || m_viewMode == 5 || m_viewMode == 6);
+        int leftPad = isPaddedView ? Theme::Get().Scale(12, m_hwnd) : 0;
+        int topPad = isPaddedView ? Theme::Get().Scale(10, m_hwnd) : 0;
         int targetX = x + leftPad;
         int targetY = y + topPad;
         int targetW = (std::max)(0, width - leftPad);
@@ -2980,9 +2955,8 @@ void FileListView::OnItemRightClicked(POINT ptScreen) {
             HANDLE hF = CreateFileW(newFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hF != INVALID_HANDLE_VALUE) {
                 CloseHandle(hF);
+                QueueSelectAndRename(newFile);
                 Refresh();
-                SelectItemByPath(newFile);
-                StartRename();
             }
             break;
         }
@@ -3001,9 +2975,8 @@ void FileListView::OnItemRightClicked(POINT ptScreen) {
                 DWORD written = 0;
                 WriteFile(hF, initContent, (DWORD)strlen(initContent), &written, nullptr);
                 CloseHandle(hF);
+                QueueSelectAndRename(newMd);
                 Refresh();
-                SelectItemByPath(newMd);
-                StartRename();
             }
             break;
         }
@@ -3028,9 +3001,8 @@ void FileListView::OnItemRightClicked(POINT ptScreen) {
                     L"番号,項目名,作成日時,備考\r\n"));
                 WriteFile(hF, header.c_str(), (DWORD)header.length(), &written, nullptr);
                 CloseHandle(hF);
+                QueueSelectAndRename(newCsv);
                 Refresh();
-                SelectItemByPath(newCsv);
-                StartRename();
             }
             break;
         }
@@ -3049,9 +3021,8 @@ void FileListView::OnItemRightClicked(POINT ptScreen) {
                 DWORD written = 0;
                 WriteFile(hF, rtfHeader, (DWORD)strlen(rtfHeader), &written, nullptr);
                 CloseHandle(hF);
+                QueueSelectAndRename(newRtf);
                 Refresh();
-                SelectItemByPath(newRtf);
-                StartRename();
             }
             break;
         }
@@ -3106,21 +3077,49 @@ void FileListView::SelectItemByPath(const std::wstring& path) {
         ListView_SetItemState(m_hwnd, targetRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         int totalCount = (int)m_filteredIndices.size();
         if (totalCount > 0) {
-            RECT rcItem = { 0 }, rcClient = { 0 };
-            GetClientRect(m_hwnd, &rcClient);
-            bool needScroll = !ListView_GetItemRect(m_hwnd, targetRow, &rcItem, LVIR_BOUNDS) ||
-                              rcItem.top < rcClient.top || rcItem.bottom > rcClient.bottom ||
-                              rcItem.left < rcClient.left ||
-                              (m_viewMode != 5 ? rcItem.right > rcClient.right : rcItem.left >= rcClient.right);
-            if (needScroll) {
-                ListView_EnsureVisible(m_hwnd, targetRow, FALSE);
-                if (m_viewMode == 5) {
-                    // Align leftmost visible column cleanly so it's never half-clipped on the left
+            if (m_viewMode == 0) {
+                // Details view: check row visibility via top index + page size.
+                // When scrolling IS needed, use absolute EnsureVisible(last) + EnsureVisible(centeredTop)
+                // so it works reliably even while WM_SETREDRAW is FALSE and never pins target to bottom!
+                int top = ListView_GetTopIndex(m_hwnd);
+                int perPage = (std::max)(1, ListView_GetCountPerPage(m_hwnd));
+                if (targetRow < top || targetRow >= top + perPage) {
+                    int desiredTop = std::clamp(targetRow - perPage / 2, 0, totalCount - 1);
+                    ListView_EnsureVisible(m_hwnd, totalCount - 1, FALSE);
+                    ListView_EnsureVisible(m_hwnd, desiredTop, FALSE);
+                }
+            } else if (m_viewMode == 5) {
+                // List view (horizontal multi-column scrolling)
+                RECT rcItem = { 0 }, rcClient = { 0 };
+                GetClientRect(m_hwnd, &rcClient);
+                bool needScroll = !ListView_GetItemRect(m_hwnd, targetRow, &rcItem, LVIR_BOUNDS) ||
+                                  rcItem.left < rcClient.left || rcItem.left >= rcClient.right;
+                if (needScroll) {
+                    ListView_EnsureVisible(m_hwnd, targetRow, FALSE);
                     RECT rcAfter = { 0 };
                     if (ListView_GetItemRect(m_hwnd, targetRow, &rcAfter, LVIR_BOUNDS) && rcAfter.left < 0) {
                         int colW = ListView_GetColumnWidth(m_hwnd, 0);
                         if (colW <= 0) colW = Theme::Get().Scale(260, m_hwnd);
                         ListView_Scroll(m_hwnd, -colW, 0);
+                    }
+                }
+            } else {
+                // Icon / Tile / Content views: only check VERTICAL visibility; if scrolling is needed,
+                // center vertically instead of slamming the item to the very bottom edge.
+                RECT rcItem = { 0 }, rcClient = { 0 };
+                GetClientRect(m_hwnd, &rcClient);
+                bool needScroll = !ListView_GetItemRect(m_hwnd, targetRow, &rcItem, LVIR_BOUNDS) ||
+                                  rcItem.top < rcClient.top || rcItem.bottom > rcClient.bottom;
+                if (needScroll) {
+                    ListView_EnsureVisible(m_hwnd, targetRow, FALSE);
+                    RECT rcAfter = { 0 };
+                    if (ListView_GetItemRect(m_hwnd, targetRow, &rcAfter, LVIR_BOUNDS)) {
+                        int viewH = rcClient.bottom - rcClient.top;
+                        int itemMid = (rcAfter.top + rcAfter.bottom) / 2;
+                        int dy = itemMid - viewH / 2;
+                        if (abs(dy) > 4) {
+                            ListView_Scroll(m_hwnd, 0, dy);
+                        }
                     }
                 }
             }
@@ -3670,10 +3669,282 @@ void FileListView::KillRenameTimer() {
     }
 }
 
+struct DetailsScrollbarGeom {
+    RECT rcWin = { 0 };
+    RECT rcCorner = { 0 };   // Top-right extension of header bar above the scrollbar
+    RECT rcTrack = { 0 };    // Full scrollbar strip starting strictly below header bottom line
+    int arrowH = 0;
+    int thumbAreaTop = 0;
+    int thumbAreaBottom = 0;
+    int thumbTop = 0;
+    int thumbBottom = 0;
+    int nMin = 0;
+    int nPos = 0;
+    int maxScroll = 0;
+    bool hasThumb = false;
+};
+
+static bool ComputeDetailsScrollbarGeom(HWND hwnd, bool windowRelative, DetailsScrollbarGeom& out) {
+    if (!hwnd) return false;
+    LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    if (!(style & WS_VSCROLL)) return false;
+
+    HWND hHeader = ListView_GetHeader(hwnd);
+    if (!hHeader || !IsWindowVisible(hHeader)) return false;
+
+    RECT rcWin = { 0 }, rcHdr = { 0 }, rcClient = { 0 };
+    if (!GetWindowRect(hwnd, &rcWin) || !GetWindowRect(hHeader, &rcHdr) || !GetClientRect(hwnd, &rcClient)) {
+        return false;
+    }
+    MapWindowPoints(hwnd, nullptr, (LPPOINT)&rcClient, 2);
+    if (rcWin.right <= rcClient.right || rcHdr.bottom <= rcHdr.top) return false;
+
+    LONG cornerLeft = (std::min)(rcHdr.right, rcClient.right);
+    LONG right = rcWin.right;
+    if (right <= cornerLeft) return false;
+
+    LONG ox = windowRelative ? rcWin.left : 0;
+    LONG oy = windowRelative ? rcWin.top : 0;
+
+    out.rcWin = rcWin;
+    out.rcCorner = { cornerLeft - ox, rcHdr.top - oy, right - ox, rcHdr.bottom - oy };
+    out.rcTrack = { cornerLeft - ox, rcHdr.bottom - oy, right - ox, rcClient.bottom - oy };
+
+    int trackH = out.rcTrack.bottom - out.rcTrack.top;
+    if (trackH <= 0) return false;
+
+    int arrowH = (std::max)(Theme::Get().Scale(16, hwnd), GetSystemMetrics(SM_CYVSCROLL));
+    if (arrowH > trackH / 3) arrowH = trackH / 3;
+    out.arrowH = arrowH;
+    out.thumbAreaTop = out.rcTrack.top + arrowH;
+    out.thumbAreaBottom = out.rcTrack.bottom - arrowH;
+
+    SCROLLINFO si = { sizeof(si), SIF_ALL };
+    if (GetScrollInfo(hwnd, SB_VERT, &si) && si.nMax >= si.nMin && si.nPage > 0) {
+        int totalRange = si.nMax - si.nMin + 1;
+        int maxScroll = totalRange - (int)si.nPage;
+        int availH = out.thumbAreaBottom - out.thumbAreaTop;
+        out.nMin = si.nMin;
+        out.nPos = si.nPos;
+        out.maxScroll = (std::max)(0, maxScroll);
+        if (maxScroll > 0 && availH > 0) {
+            int minThumb = (std::min)(Theme::Get().Scale(24, hwnd), availH);
+            int thumbH = (int)((int64_t)availH * (int64_t)si.nPage / totalRange);
+            thumbH = std::clamp(thumbH, minThumb, availH);
+            int clampedPos = std::clamp(si.nPos - si.nMin, 0, maxScroll);
+            out.thumbTop = out.thumbAreaTop + (int)((int64_t)(availH - thumbH) * clampedPos / maxScroll);
+            out.thumbBottom = out.thumbTop + thumbH;
+            out.hasThumb = true;
+        }
+    }
+    return true;
+}
+
+static void PaintDetailsHeaderAndScrollbar(HWND hwnd, bool isHover, bool isDragging, int dragThumbTopWin = -1) {
+    DetailsScrollbarGeom g;
+    if (!ComputeDetailsScrollbarGeom(hwnd, true, g)) return;
+
+    HDC hdcWin = GetWindowDC(hwnd);
+    if (!hdcWin) return;
+
+    bool isDark = Theme::Get().IsDarkMode();
+    COLORREF hdrBg = isDark ? Theme::Get().ClrSurface() : RGB(246, 246, 248);
+    COLORREF hdrBorder = isDark ? Theme::Get().ClrBorder() : RGB(218, 220, 224);
+    COLORREF trackBg = isDark ? RGB(23, 23, 23) : RGB(240, 240, 240);
+
+    // 1. Seamless header extension + continuous 1px bottom line across scrollbar top corner
+    {
+        HBRUSH hbrHdr = CreateSolidBrush(hdrBg);
+        if (hbrHdr) {
+            FillRect(hdcWin, &g.rcCorner, hbrHdr);
+            DeleteObject(hbrHdr);
+        }
+        HPEN hPen = CreatePen(PS_SOLID, 1, hdrBorder);
+        if (hPen) {
+            HGDIOBJ oldPen = SelectObject(hdcWin, hPen);
+            MoveToEx(hdcWin, g.rcCorner.left, g.rcCorner.bottom - 1, nullptr);
+            LineTo(hdcWin, g.rcCorner.right, g.rcCorner.bottom - 1);
+            SelectObject(hdcWin, oldPen);
+            DeleteObject(hPen);
+        }
+    }
+
+    // 2. Double-buffered Win11-style vertical scrollbar strictly below the header bottom border
+    int tw = g.rcTrack.right - g.rcTrack.left;
+    int th = g.rcTrack.bottom - g.rcTrack.top;
+    if (tw > 0 && th > 0) {
+        HDC memDC = CreateCompatibleDC(hdcWin);
+        HBITMAP memBM = CreateCompatibleBitmap(hdcWin, tw, th);
+        if (memDC && memBM) {
+            HGDIOBJ oldBM = SelectObject(memDC, memBM);
+            RECT rcLocal = { 0, 0, tw, th };
+            HBRUSH hbrTrack = CreateSolidBrush(trackBg);
+            if (hbrTrack) {
+                FillRect(memDC, &rcLocal, hbrTrack);
+                DeleteObject(hbrTrack);
+            }
+
+            {
+                Gdiplus::Graphics gfx(memDC);
+                gfx.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+                // Subtle up/down chevrons when hovered or dragging
+                if (g.hasThumb && (isHover || isDragging) && g.arrowH >= 10) {
+                    COLORREF arrClr = isDark ? RGB(155, 155, 155) : RGB(120, 120, 120);
+                    Gdiplus::SolidBrush arrBrush(Gdiplus::Color(255, GetRValue(arrClr), GetGValue(arrClr), GetBValue(arrClr)));
+                    float cx = tw * 0.5f;
+                    float halfW = (float)Theme::Get().Scale(3, hwnd);
+                    float triH = (float)Theme::Get().Scale(3, hwnd);
+                    float upCy = g.arrowH * 0.5f;
+                    Gdiplus::PointF upPts[3] = {
+                        { cx, upCy - triH * 0.6f },
+                        { cx - halfW, upCy + triH * 0.6f },
+                        { cx + halfW, upCy + triH * 0.6f }
+                    };
+                    gfx.FillPolygon(&arrBrush, upPts, 3);
+
+                    float dnCy = th - g.arrowH * 0.5f;
+                    Gdiplus::PointF dnPts[3] = {
+                        { cx, dnCy + triH * 0.6f },
+                        { cx - halfW, dnCy - triH * 0.6f },
+                        { cx + halfW, dnCy - triH * 0.6f }
+                    };
+                    gfx.FillPolygon(&arrBrush, dnPts, 3);
+                }
+
+                // Rounded thumb pill (thin when idle, expands smoothly on hover/drag)
+                if (g.hasThumb) {
+                    bool active = (isHover || isDragging);
+                    float pillW = (float)(active ? Theme::Get().Scale(6, hwnd) : Theme::Get().Scale(3, hwnd));
+                    if (pillW > tw - 4.0f) pillW = (float)(std::max)(2, tw - 4);
+                    float pillX = (tw - pillW) * 0.5f;
+                    int thumbH = g.thumbBottom - g.thumbTop;
+                    int drawThumbTop = g.thumbTop;
+                    if (isDragging && dragThumbTopWin >= 0) {
+                        drawThumbTop = std::clamp(dragThumbTopWin, g.thumbAreaTop, g.thumbAreaBottom - thumbH);
+                    }
+                    float pillY = (float)(drawThumbTop - g.rcTrack.top);
+                    float pillH = (float)thumbH;
+                    float rad = pillW * 0.5f;
+                    if (rad > pillH * 0.5f) rad = pillH * 0.5f;
+
+                    COLORREF thumbClr = active
+                        ? (isDark ? RGB(170, 170, 170) : RGB(115, 115, 115))
+                        : (isDark ? RGB(130, 130, 130) : RGB(150, 150, 150));
+                    Gdiplus::SolidBrush tb(Gdiplus::Color(255, GetRValue(thumbClr), GetGValue(thumbClr), GetBValue(thumbClr)));
+
+                    Gdiplus::GraphicsPath path;
+                    float d = rad * 2.0f;
+                    path.AddArc(pillX, pillY, d, d, 180.0f, 90.0f);
+                    path.AddArc(pillX + pillW - d, pillY, d, d, 270.0f, 90.0f);
+                    path.AddArc(pillX + pillW - d, pillY + pillH - d, d, d, 0.0f, 90.0f);
+                    path.AddArc(pillX, pillY + pillH - d, d, d, 90.0f, 90.0f);
+                    path.CloseFigure();
+                    gfx.FillPath(&tb, &path);
+                }
+            }
+
+            BitBlt(hdcWin, g.rcTrack.left, g.rcTrack.top, tw, th, memDC, 0, 0, SRCCOPY);
+            SelectObject(memDC, oldBM);
+        }
+        if (memBM) DeleteObject(memBM);
+        if (memDC) DeleteDC(memDC);
+    }
+
+    ReleaseDC(hwnd, hdcWin);
+}
+
 LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     FileListView* pThis = (FileListView*)dwRefData;
 
     switch (msg) {
+    case WM_NCPAINT: {
+        LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        if (pThis && pThis->m_viewMode == 0) {
+            PaintDetailsHeaderAndScrollbar(hwnd, pThis->m_sbHover, pThis->m_sbDragging,
+                                           pThis->m_sbDragging ? pThis->m_sbDragThumbTopWin : -1);
+        }
+        return res;
+    }
+    case WM_NCMOUSEMOVE: {
+        if (pThis && pThis->m_viewMode == 0) {
+            DetailsScrollbarGeom g;
+            if (ComputeDetailsScrollbarGeom(hwnd, false, g)) {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                bool overTrack = PtInRect(&g.rcTrack, pt) != FALSE;
+                if (overTrack && !pThis->m_sbTrackingLeave) {
+                    TRACKMOUSEEVENT tme = { sizeof(tme), TME_NONCLIENT | TME_LEAVE, hwnd, 0 };
+                    TrackMouseEvent(&tme);
+                    pThis->m_sbTrackingLeave = true;
+                }
+                if (overTrack != pThis->m_sbHover) {
+                    pThis->m_sbHover = overTrack;
+                    PaintDetailsHeaderAndScrollbar(hwnd, pThis->m_sbHover, pThis->m_sbDragging,
+                                                   pThis->m_sbDragging ? pThis->m_sbDragThumbTopWin : -1);
+                }
+                if (overTrack || PtInRect(&g.rcCorner, pt)) {
+                    return 0;
+                }
+            }
+        }
+        break;
+    }
+    case WM_NCMOUSELEAVE: {
+        if (pThis && pThis->m_viewMode == 0) {
+            pThis->m_sbTrackingLeave = false;
+            if (pThis->m_sbHover) {
+                pThis->m_sbHover = false;
+                PaintDetailsHeaderAndScrollbar(hwnd, false, pThis->m_sbDragging,
+                                               pThis->m_sbDragging ? pThis->m_sbDragThumbTopWin : -1);
+            }
+        }
+        break;
+    }
+    case WM_NCLBUTTONDOWN: {
+        if (pThis && pThis->m_viewMode == 0 && wParam == HTBORDER) {
+            DetailsScrollbarGeom g;
+            if (ComputeDetailsScrollbarGeom(hwnd, false, g)) {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (PtInRect(&g.rcCorner, pt)) {
+                    return 0;
+                }
+                if (PtInRect(&g.rcTrack, pt) && g.hasThumb) {
+                    if (pt.y < g.thumbAreaTop) {
+                        SendMessageW(hwnd, WM_VSCROLL, SB_LINEUP, 0);
+                    } else if (pt.y >= g.thumbAreaBottom) {
+                        SendMessageW(hwnd, WM_VSCROLL, SB_LINEDOWN, 0);
+                    } else if (pt.y >= g.thumbTop && pt.y < g.thumbBottom) {
+                        pThis->m_sbDragging = true;
+                        pThis->m_sbHover = true;
+                        pThis->m_sbDragStartY = pt.y;
+                        pThis->m_sbDragStartThumbY = g.thumbTop;
+                        pThis->m_sbDragThumbTopWin = g.thumbTop - g.rcWin.top;
+                        SetCapture(hwnd);
+                        PaintDetailsHeaderAndScrollbar(hwnd, true, true, pThis->m_sbDragThumbTopWin);
+                    } else if (pt.y < g.thumbTop) {
+                        SendMessageW(hwnd, WM_VSCROLL, SB_PAGEUP, 0);
+                    } else {
+                        SendMessageW(hwnd, WM_VSCROLL, SB_PAGEDOWN, 0);
+                    }
+                    return 0;
+                }
+            }
+        }
+        break;
+    }
+    case WM_NCHITTEST: {
+        if (pThis && pThis->m_viewMode == 0) {
+            DetailsScrollbarGeom g;
+            if (ComputeDetailsScrollbarGeom(hwnd, false, g)) {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (PtInRect(&g.rcCorner, pt) || PtInRect(&g.rcTrack, pt)) {
+                    return HTBORDER;
+                }
+            }
+        }
+        break;
+    }
     case WM_SIZE: {
         LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
         if (pThis && pThis->m_viewMode == 7) {
@@ -3761,6 +4032,10 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
 
                 ReleaseDC(hwnd, hdc);
             }
+        }
+        if (pThis && pThis->m_viewMode == 0) {
+            PaintDetailsHeaderAndScrollbar(hwnd, pThis->m_sbHover, pThis->m_sbDragging,
+                                           pThis->m_sbDragging ? pThis->m_sbDragThumbTopWin : -1);
         }
         return res;
     }
@@ -4209,6 +4484,15 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (pThis && pThis->m_sbDragging) {
+            pThis->m_sbDragging = false;
+            pThis->m_sbDragThumbTopWin = -1;
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            PaintDetailsHeaderAndScrollbar(hwnd, pThis->m_sbHover, false, -1);
+            return 0;
+        }
         if (pThis && pThis->m_iconDragPending) {
             int clickedItem = pThis->m_iconDragItem;
             bool collapseSelection = pThis->m_iconDragDeselectOthersOnUp;
@@ -4245,6 +4529,11 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         break;
     }
     case WM_CAPTURECHANGED: {
+        if (pThis && pThis->m_sbDragging) {
+            pThis->m_sbDragging = false;
+            pThis->m_sbDragThumbTopWin = -1;
+            PaintDetailsHeaderAndScrollbar(hwnd, pThis->m_sbHover, false, -1);
+        }
         if (pThis && pThis->m_gesture.IsTracking()) {
             pThis->m_gesture.Cancel(hwnd, false);
         }
@@ -4258,6 +4547,50 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
     case WM_MOUSEMOVE: {
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
+
+        if (pThis && pThis->m_sbDragging) {
+            DetailsScrollbarGeom g;
+            if (ComputeDetailsScrollbarGeom(hwnd, false, g) && g.hasThumb) {
+                int availH = g.thumbAreaBottom - g.thumbAreaTop;
+                int thumbH = g.thumbBottom - g.thumbTop;
+                int travel = availH - thumbH;
+                if (travel > 0 && g.maxScroll > 0) {
+                    POINT ptScreen = { x, y };
+                    ClientToScreen(hwnd, &ptScreen);
+                    int dy = ptScreen.y - pThis->m_sbDragStartY;
+                    int newThumbTopScreen = std::clamp(pThis->m_sbDragStartThumbY + dy, g.thumbAreaTop, g.thumbAreaBottom - thumbH);
+                    pThis->m_sbDragThumbTopWin = newThumbTopScreen - g.rcWin.top;
+
+                    // Round to nearest row for responsive scroll tracking without truncation bias
+                    int relY = newThumbTopScreen - g.thumbAreaTop;
+                    int targetPos = g.nMin + (int)(((int64_t)relY * g.maxScroll + travel / 2) / travel);
+                    targetPos = std::clamp(targetPos, g.nMin, g.nMin + g.maxScroll);
+
+                    int deltaRows = targetPos - g.nPos;
+                    if (deltaRows != 0) {
+                        if (targetPos == g.nMin) {
+                            ListView_EnsureVisible(hwnd, 0, FALSE);
+                        } else if (targetPos == g.nMin + g.maxScroll) {
+                            int totalCount = (int)pThis->m_filteredIndices.size();
+                            if (totalCount > 0) {
+                                ListView_EnsureVisible(hwnd, totalCount - 1, FALSE);
+                            }
+                        } else {
+                            RECT rcItem = { 0 };
+                            int rowH = (ListView_GetItemRect(hwnd, 0, &rcItem, LVIR_BOUNDS) && rcItem.bottom > rcItem.top)
+                                ? (rcItem.bottom - rcItem.top)
+                                : pThis->GetDesiredRowHeight();
+                            if (rowH > 0) {
+                                ListView_Scroll(hwnd, 0, deltaRows * rowH);
+                            }
+                        }
+                        pThis->ScheduleViewportRefresh();
+                    }
+                }
+                PaintDetailsHeaderAndScrollbar(hwnd, true, true, pThis->m_sbDragThumbTopWin);
+            }
+            return 0;
+        }
 
         if (pThis && pThis->m_iconDragPending && (wParam & MK_LBUTTON)) {
             int dx = abs(x - pThis->m_iconDragStartPt.x);
@@ -4526,7 +4859,12 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
         if (pThis) {
             pThis->ScheduleViewportRefresh();
         }
-        break;
+        LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        if (pThis && pThis->m_viewMode == 0 && msg != WM_HSCROLL) {
+            PaintDetailsHeaderAndScrollbar(hwnd, pThis->m_sbHover, pThis->m_sbDragging,
+                                           pThis->m_sbDragging ? pThis->m_sbDragThumbTopWin : -1);
+        }
+        return res;
     }
     case WM_TIMER: {
         if (wParam == 708) {
@@ -4653,6 +4991,7 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
     case FileListView::WM_ASYNC_NAV_COMPLETE: {
         auto* pResult = (FileListView::AsyncNavResult*)lParam;
         if (pResult) {
+            pThis->ReapLocalRefreshJobs(false);
             if (pResult->generation == pThis->m_navGeneration && pResult->path == pThis->m_currentPath) {
                 KillTimer(pThis->m_hwnd, 706);
                 bool wasShowingCard = pThis->m_showNavLoadingCard;
@@ -4662,27 +5001,71 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     InvalidateRect(pThis->m_hwnd, nullptr, TRUE);
                 }
                 if (pResult->success) {
-                    pThis->m_allItems = std::move(pResult->items);
-                    pThis->SortItems();
-                    pThis->UpdateHeaderSortArrow();
-                    ListView_SetItemCountEx(pThis->m_hwnd, 0, 0);
-                    ListView_SetItemState(pThis->m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-                    pThis->ApplyFilter();
-                    if (pThis->m_hasPendingRestore) {
-                        pThis->RestoreViewState(pThis->m_pendingRestoreState);
-                        pThis->m_hasPendingRestore = false;
+                    bool doRename = false;
+                    {
+                        struct RedrawGuard {
+                            HWND h = nullptr;
+                            bool active = false;
+                            ~RedrawGuard() {
+                                if (active && h) {
+                                    SendMessageW(h, WM_SETREDRAW, TRUE, 0);
+                                }
+                            }
+                        };
+                        RedrawGuard guard{ pThis->m_hwnd, pResult->isRefresh && !pResult->isSlowPath };
+                        if (guard.active) {
+                            SendMessageW(pThis->m_hwnd, WM_SETREDRAW, FALSE, 0);
+                        }
+
+                        pThis->m_allItems = std::move(pResult->items);
+                        pThis->SortItems();
+                        pThis->UpdateHeaderSortArrow();
+                        ListView_SetItemCountEx(pThis->m_hwnd, 0, 0);
+                        ListView_SetItemState(pThis->m_hwnd, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                        pThis->ApplyFilter();
+                        if (pThis->m_hasPendingRestore) {
+                            pThis->RestoreViewState(pThis->m_pendingRestoreState);
+                            pThis->m_hasPendingRestore = false;
+                        } else if (pResult->isRefresh && !pResult->isSlowPath) {
+                            pThis->RestoreViewState(pResult->savedState);
+                        }
+                        if (!pThis->m_pendingSelectPath.empty()) {
+                            std::wstring target = pThis->m_pendingSelectPath;
+                            pThis->m_pendingSelectPath.clear();
+                            doRename = pThis->m_pendingRenameAfterSelect;
+                            pThis->m_pendingRenameAfterSelect = false;
+                            pThis->SelectItemByPath(target);
+                        } else if (pResult->isRefresh && !pResult->isSlowPath &&
+                                   (!pResult->savedSelectedPaths.empty() || !pResult->savedFocusedPath.empty())) {
+                            for (int row = 0; row < (int)pThis->m_filteredIndices.size(); ++row) {
+                                int idx = pThis->m_filteredIndices[row];
+                                if (idx < 0 || idx >= (int)pThis->m_allItems.size()) continue;
+                                const std::wstring& fp = pThis->m_allItems[idx].fullPath;
+                                UINT state = 0;
+                                for (const auto& sp : pResult->savedSelectedPaths) {
+                                    if (_wcsicmp(fp.c_str(), sp.c_str()) == 0) {
+                                        state |= LVIS_SELECTED;
+                                        break;
+                                    }
+                                }
+                                if (!pResult->savedFocusedPath.empty() && _wcsicmp(fp.c_str(), pResult->savedFocusedPath.c_str()) == 0) {
+                                    state |= LVIS_FOCUSED;
+                                }
+                                if (state != 0) {
+                                    ListView_SetItemState(pThis->m_hwnd, row, state, LVIS_SELECTED | LVIS_FOCUSED);
+                                }
+                            }
+                        }
                     }
-                    if (!pThis->m_pendingSelectPath.empty()) {
-                        std::wstring target = pThis->m_pendingSelectPath;
-                        pThis->m_pendingSelectPath.clear();
-                        bool doRename = pThis->m_pendingRenameAfterSelect;
-                        pThis->m_pendingRenameAfterSelect = false;
-                        pThis->SelectItemByPath(target);
-                        if (doRename) pThis->StartRename();
+                    if (pResult->isRefresh && !pResult->isSlowPath) {
+                        InvalidateRect(pThis->m_hwnd, nullptr, FALSE);
                     }
+                    if (doRename) pThis->StartRename();
                     pThis->NotifyStatus();
-                    pThis->m_watcher.Watch(pThis->m_currentPath, pThis->m_hwnd, WM_NOTIFY_DIR_CHANGED);
-                    if (pThis->m_calcFolderSize && pThis->m_currentPath != L"此电脑" && pThis->m_currentPath != L"This PC") {
+                    if (!(pResult->isRefresh && !pResult->isSlowPath)) {
+                        pThis->m_watcher.Watch(pThis->m_currentPath, pThis->m_hwnd, WM_NOTIFY_DIR_CHANGED);
+                    }
+                    if (pThis->m_calcFolderSize && pThis->m_currentPath != L"此电脑" && pThis->m_currentPath != L"This PC" && pThis->m_currentPath != L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
                         bool anyCached = false;
                         for (auto& item : pThis->m_allItems) {
                             if (item.isFolder && !item.isDrive) {
@@ -4702,13 +5085,24 @@ LRESULT CALLBACK FileListView::ListSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
                     pThis->StartCustomIconLoader();
                     pThis->StartThumbnailLoader();
                 } else {
-                    pThis->m_allItems.clear();
-                    pThis->ApplyFilter();
-                    if (pThis->onStatusText) {
-                        bool isVirt = ShellUtils::IsVirtualShellPath(pThis->m_currentPath);
-                        pThis->onStatusText(isVirt
-                            ? I18n::Get().Pick(L"无法访问便携设备（可能已断开连接）", L"無法存取可攜式裝置（可能已中斷連線）", L"Cannot access portable device (may be disconnected)", L"ポータブル デバイスにアクセスできません（切断された可能性があります）")
-                            : I18n::Get().Pick(L"无法访问路径（设备或网络可能已断开）", L"無法存取路徑（裝置或網路可能已中斷）", L"Cannot access path (device or network may be disconnected)", L"パスにアクセスできません（デバイスまたはネットワークが切断された可能性があります）"));
+                    if (pResult->isRefresh && !pResult->isSlowPath) {
+                        if (pThis->m_currentPath != L"This PC" && pThis->m_currentPath != L"此电脑" && pThis->m_currentPath != L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") {
+                            std::wstring parent = ShellUtils::GetParentPath(pThis->m_currentPath);
+                            if (parent.empty() || !ShellUtils::IsValidDirectory(parent)) {
+                                pThis->NavigateTo(L"This PC", true);
+                            } else {
+                                pThis->NavigateTo(parent, true);
+                            }
+                        }
+                    } else {
+                        pThis->m_allItems.clear();
+                        pThis->ApplyFilter();
+                        if (pThis->onStatusText) {
+                            bool isVirt = ShellUtils::IsVirtualShellPath(pThis->m_currentPath);
+                            pThis->onStatusText(isVirt
+                                ? I18n::Get().Pick(L"无法访问便携设备（可能已断开连接）", L"無法存取可攜式裝置（可能已中斷連線）", L"Cannot access portable device (may be disconnected)", L"ポータブル デバイスにアクセスできません（切断された可能性があります）")
+                                : I18n::Get().Pick(L"无法访问路径（设备或网络可能已断开）", L"無法存取路徑（裝置或網路可能已中斷）", L"Cannot access path (device or network may be disconnected)", L"パスにアクセスできません（デバイスまたはネットワークが切断された可能性があります）"));
+                        }
                     }
                 }
             }
@@ -4898,6 +5292,9 @@ LRESULT CALLBACK FileListView::ParentSubclassProc(HWND hwnd, UINT msg, WPARAM wP
                                 pDisp->item.cColumns = 0;
                             }
                         }
+                    }
+                    if (pDisp->item.mask & LVIF_INDENT) {
+                        pDisp->item.iIndent = (pThis->m_viewMode == 0 && pDisp->item.iSubItem == 0 && !Config::Get().showItemCheckBoxes) ? 1 : 0;
                     }
                     if (Config::Get().showItemCheckBoxes && (pDisp->item.mask & LVIF_STATE)) {
                         pDisp->item.stateMask |= LVIS_STATEIMAGEMASK;

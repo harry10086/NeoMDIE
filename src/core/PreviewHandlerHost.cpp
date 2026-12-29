@@ -73,7 +73,17 @@ bool PreviewHandlerHost::QueryPreviewHandlerClsid(const std::wstring& ext, CLSID
     return false;
 }
 
+void PreviewHandlerHost::CancelAsyncImagePreview() {
+    ++m_imageGen;
+    if (m_imageCancelToken) {
+        m_imageCancelToken->store(true);
+        m_imageCancelToken.reset();
+    }
+    m_isImageLoading = false;
+}
+
 void PreviewHandlerHost::Unload() {
+    CancelAsyncImagePreview();
     if (m_pPreviewHandler) {
         m_pPreviewHandler->Unload();
         m_pPreviewHandler->Release();
@@ -91,106 +101,180 @@ void PreviewHandlerHost::Unload() {
     m_currentFile.clear();
 }
 
-bool PreviewHandlerHost::LoadImagePreview(const std::wstring& filePath) {
-    IWICImagingFactory* pFactory = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                  IID_PPV_ARGS(&pFactory));
-    if (FAILED(hr) || !pFactory) return false;
+bool PreviewHandlerHost::OnAsyncImageReady(WPARAM wParam, LPARAM lParam) {
+    auto* pRes = (AsyncImageResult*)lParam;
+    if (!pRes) return false;
 
-    IWICBitmapDecoder* pDecoder = nullptr;
-    hr = pFactory->CreateDecoderFromFilename(filePath.c_str(), nullptr, GENERIC_READ,
-                                            WICDecodeMetadataCacheOnDemand, &pDecoder);
-    if (FAILED(hr) || !pDecoder) {
-        pFactory->Release();
+    uint64_t gen = (uint64_t)wParam;
+    bool isCurrent = (gen == m_imageGen && pRes->filePath == m_currentFile);
+    if (!isCurrent) {
+        if (pRes->hBitmap) DeleteObject(pRes->hBitmap);
+        delete pRes;
         return false;
     }
 
-    IWICBitmapFrameDecode* pFrame = nullptr;
-    hr = pDecoder->GetFrame(0, &pFrame);
-    if (FAILED(hr) || !pFrame) {
-        pDecoder->Release();
-        pFactory->Release();
-        return false;
+    m_isImageLoading = false;
+    m_fallbackText.clear();
+    if (m_hFallbackBitmap) {
+        DeleteObject(m_hFallbackBitmap);
+        m_hFallbackBitmap = nullptr;
     }
-
-    IWICFormatConverter* pConverter = nullptr;
-    hr = pFactory->CreateFormatConverter(&pConverter);
-    if (FAILED(hr) || !pConverter) {
-        pFrame->Release();
-        pDecoder->Release();
-        pFactory->Release();
-        return false;
+    if (pRes->success && pRes->hBitmap) {
+        m_hFallbackBitmap = pRes->hBitmap;
+        m_imgWidth = pRes->bmpWidth;
+        m_imgHeight = pRes->bmpHeight;
+        m_imgInfoText = std::move(pRes->infoText);
+    } else {
+        if (pRes->hBitmap) DeleteObject(pRes->hBitmap);
+        m_imgWidth = 0;
+        m_imgHeight = 0;
+        m_imgInfoText.clear();
     }
+    delete pRes;
+    return true;
+}
 
-    hr = pConverter->Initialize(pFrame, GUID_WICPixelFormat32bppPBGRA,
-                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-    if (FAILED(hr)) {
-        pConverter->Release();
-        pFrame->Release();
-        pDecoder->Release();
-        pFactory->Release();
-        return false;
-    }
+bool PreviewHandlerHost::StartAsyncImagePreview(const std::wstring& filePath) {
+    if (!m_hwndContainer) return false;
 
-    UINT width = 0, height = 0;
-    pConverter->GetSize(&width, &height);
-    if (width == 0 || height == 0) {
-        pConverter->Release();
-        pFrame->Release();
-        pDecoder->Release();
-        pFactory->Release();
-        return false;
-    }
+    RECT rc = { 0 };
+    GetClientRect(m_hwndContainer, &rc);
+    int headerH = Theme::Get().Scale(26, m_hwndContainer);
+    int maxW = (std::max)(128, (int)(rc.right - rc.left) - 16);
+    int maxH = (std::max)(128, (int)(rc.bottom - rc.top - headerH) - 48);
+    maxW = (std::min)(maxW, 1920);
+    maxH = (std::min)(maxH, 1920);
 
-    BITMAPINFO bi = { 0 };
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = (LONG)width;
-    bi.bmiHeader.biHeight = -(LONG)height; // top-down
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
+    auto cancelToken = std::make_shared<std::atomic<bool>>(false);
+    m_imageCancelToken = cancelToken;
+    uint64_t gen = ++m_imageGen;
+    m_isImageLoading = true;
+    m_fallbackText = I18n::Get().Pick(L"正在加载图片...", L"正在載入圖片...", L"Loading image...", L"画像を読み込み中...");
 
-    void* pBits = nullptr;
-    HDC hdcScreen = GetDC(nullptr);
-    HBITMAP hDIB = CreateDIBSection(hdcScreen, &bi, DIB_RGB_COLORS, &pBits, nullptr, 0);
-    ReleaseDC(nullptr, hdcScreen);
+    HWND hwndTarget = m_hwndContainer;
+    UINT readyMsg = WM_PREVIEW_IMAGE_READY;
 
-    if (hDIB && pBits) {
-        UINT stride = width * 4;
-        UINT bufferSize = stride * height;
-        hr = pConverter->CopyPixels(nullptr, stride, bufferSize, (BYTE*)pBits);
-        if (SUCCEEDED(hr)) {
-            m_hFallbackBitmap = hDIB;
-            m_imgWidth = (int)width;
-            m_imgHeight = (int)height;
+    try {
+        std::thread([hwndTarget, readyMsg, gen, cancelToken, filePath, maxW, maxH]() {
+            HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            auto* pRes = new AsyncImageResult();
+            pRes->filePath = filePath;
 
-            uint64_t fileSize = 0;
-            WIN32_FILE_ATTRIBUTE_DATA fad;
-            if (GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)) {
-                ULARGE_INTEGER uli;
-                uli.LowPart = fad.nFileSizeLow;
-                uli.HighPart = fad.nFileSizeHigh;
-                fileSize = uli.QuadPart;
+            if (!cancelToken->load()) {
+                IWICImagingFactory* pFactory = nullptr;
+                HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                              IID_PPV_ARGS(&pFactory));
+                if (SUCCEEDED(hr) && pFactory) {
+                    IWICBitmapDecoder* pDecoder = nullptr;
+                    hr = pFactory->CreateDecoderFromFilename(filePath.c_str(), nullptr, GENERIC_READ,
+                                                            WICDecodeMetadataCacheOnDemand, &pDecoder);
+                    if (SUCCEEDED(hr) && pDecoder && !cancelToken->load()) {
+                        IWICBitmapFrameDecode* pFrame = nullptr;
+                        hr = pDecoder->GetFrame(0, &pFrame);
+                        if (SUCCEEDED(hr) && pFrame && !cancelToken->load()) {
+                            UINT origW = 0, origH = 0;
+                            pFrame->GetSize(&origW, &origH);
+                            if (origW > 0 && origH > 0) {
+                                // Downscale to preview pane bounds via WIC scaler (never upscale small images)
+                                UINT targetW = origW;
+                                UINT targetH = origH;
+                                double scaleW = (double)maxW / (double)origW;
+                                double scaleH = (double)maxH / (double)origH;
+                                double scale = (std::min)(scaleW, scaleH);
+                                IWICBitmapSource* pSource = pFrame;
+                                IWICBitmapScaler* pScaler = nullptr;
+                                if (scale < 1.0) {
+                                    targetW = (std::max)(1U, (UINT)(origW * scale));
+                                    targetH = (std::max)(1U, (UINT)(origH * scale));
+                                    if (SUCCEEDED(pFactory->CreateBitmapScaler(&pScaler)) && pScaler) {
+                                        if (SUCCEEDED(pScaler->Initialize(pFrame, targetW, targetH, WICBitmapInterpolationModeFant))) {
+                                            pSource = pScaler;
+                                        } else {
+                                            pScaler->Release();
+                                            pScaler = nullptr;
+                                            targetW = origW;
+                                            targetH = origH;
+                                        }
+                                    }
+                                }
+
+                                IWICFormatConverter* pConverter = nullptr;
+                                if (!cancelToken->load() && SUCCEEDED(pFactory->CreateFormatConverter(&pConverter)) && pConverter) {
+                                    hr = pConverter->Initialize(pSource, GUID_WICPixelFormat32bppPBGRA,
+                                                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+                                    if (SUCCEEDED(hr) && !cancelToken->load()) {
+                                        BITMAPINFO bi = { 0 };
+                                        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                                        bi.bmiHeader.biWidth = (LONG)targetW;
+                                        bi.bmiHeader.biHeight = -(LONG)targetH; // top-down
+                                        bi.bmiHeader.biPlanes = 1;
+                                        bi.bmiHeader.biBitCount = 32;
+                                        bi.bmiHeader.biCompression = BI_RGB;
+
+                                        void* pBits = nullptr;
+                                        HDC hdcScreen = GetDC(nullptr);
+                                        HBITMAP hDIB = CreateDIBSection(hdcScreen, &bi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+                                        ReleaseDC(nullptr, hdcScreen);
+
+                                        if (hDIB && pBits) {
+                                            UINT stride = targetW * 4;
+                                            UINT bufferSize = stride * targetH;
+                                            hr = pConverter->CopyPixels(nullptr, stride, bufferSize, (BYTE*)pBits);
+                                            if (SUCCEEDED(hr) && !cancelToken->load()) {
+                                                uint64_t fileSize = 0;
+                                                WIN32_FILE_ATTRIBUTE_DATA fad;
+                                                if (GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)) {
+                                                    ULARGE_INTEGER uli;
+                                                    uli.LowPart = fad.nFileSizeLow;
+                                                    uli.HighPart = fad.nFileSizeHigh;
+                                                    fileSize = uli.QuadPart;
+                                                }
+                                                const wchar_t* pExt = PathFindExtensionW(filePath.c_str());
+                                                std::wstring extStr = pExt ? (pExt + 1) : L"";
+                                                std::transform(extStr.begin(), extStr.end(), extStr.begin(), ::towupper);
+
+                                                wchar_t infoBuf[128];
+                                                StringCchPrintfW(infoBuf, 128, L"%u × %u  ·  %s  ·  %s",
+                                                                 origW, origH, extStr.c_str(), Util::FormatBytes(fileSize).c_str());
+
+                                                pRes->hBitmap = hDIB;
+                                                pRes->bmpWidth = (int)targetW;
+                                                pRes->bmpHeight = (int)targetH;
+                                                pRes->infoText = infoBuf;
+                                                pRes->success = true;
+                                            } else {
+                                                DeleteObject(hDIB);
+                                            }
+                                        }
+                                    }
+                                    pConverter->Release();
+                                }
+                                if (pScaler) pScaler->Release();
+                            }
+                            pFrame->Release();
+                        }
+                        pDecoder->Release();
+                    }
+                    pFactory->Release();
+                }
             }
 
-            const wchar_t* pExt = PathFindExtensionW(filePath.c_str());
-            std::wstring extStr = pExt ? (pExt + 1) : L"";
-            std::transform(extStr.begin(), extStr.end(), extStr.begin(), ::towupper);
-
-            wchar_t infoBuf[128];
-            StringCchPrintfW(infoBuf, 128, L"%d × %d  ·  %s  ·  %s",
-                             m_imgWidth, m_imgHeight, extStr.c_str(), Util::FormatBytes(fileSize).c_str());
-            m_imgInfoText = infoBuf;
-        } else {
-            DeleteObject(hDIB);
-        }
+            if (cancelToken->load() || !IsWindow(hwndTarget) ||
+                !PostMessageW(hwndTarget, readyMsg, (WPARAM)gen, (LPARAM)pRes)) {
+                if (pRes->hBitmap) DeleteObject(pRes->hBitmap);
+                delete pRes;
+            }
+            if (SUCCEEDED(hrCom)) {
+                CoUninitialize();
+            }
+        }).detach();
+    } catch (...) {
+        m_isImageLoading = false;
+        m_fallbackText.clear();
+        return false;
     }
 
-    pConverter->Release();
-    pFrame->Release();
-    pDecoder->Release();
-    pFactory->Release();
-    return (m_hFallbackBitmap != nullptr);
+    return true;
 }
 
 bool PreviewHandlerHost::LoadFile(const std::wstring& filePath) {
@@ -206,11 +290,11 @@ bool PreviewHandlerHost::LoadFile(const std::wstring& filePath) {
     std::wstring lowerExt = ext;
     std::transform(lowerExt.begin(), lowerExt.end(), lowerExt.begin(), ::towlower);
 
-    // 1. Direct high-performance WIC Image Preview (JPG, PNG, GIF, BMP, WEBP, ICO, TIFF etc.)
+    // 1. Direct async WIC Image Preview with viewport downscaling (JPG, PNG, GIF, BMP, WEBP, ICO, TIFF etc.)
     if (lowerExt == L".jpg" || lowerExt == L".jpeg" || lowerExt == L".png" || lowerExt == L".bmp" ||
         lowerExt == L".gif" || lowerExt == L".ico" || lowerExt == L".webp" || lowerExt == L".tif" ||
         lowerExt == L".tiff" || lowerExt == L".jfif" || lowerExt == L".cur" || lowerExt == L".dib") {
-        if (LoadImagePreview(filePath)) {
+        if (StartAsyncImagePreview(filePath)) {
             return true;
         }
     }

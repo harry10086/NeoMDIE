@@ -343,7 +343,7 @@ void MultiPaneContainer::LayoutChildren() {
   int splitW = Theme::Get().Scale(6, m_hwnd);
   int count = GetPaneCount();
   int headerH = (count > 1) ? Theme::Get().Scale(28, m_hwnd) : 0;
-  int borderPad = 1;
+  int borderPad = 0;
 
   auto positionPane = [&](int idx, int x, int y, int w, int h) {
     if (idx >= 0 && idx < 4) {

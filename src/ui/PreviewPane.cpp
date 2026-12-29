@@ -7,6 +7,9 @@ PreviewPane::PreviewPane() {
 }
 
 PreviewPane::~PreviewPane() {
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, TIMER_PREVIEW_DEBOUNCE);
+    }
 }
 
 HWND PreviewPane::Create(HWND hwndParent, int id) {
@@ -32,15 +35,30 @@ HWND PreviewPane::Create(HWND hwndParent, int id) {
 }
 
 void PreviewPane::SetFile(const std::wstring& filePath) {
-    m_currentFile = filePath;
-    m_host.LoadFile(filePath);
-    InvalidateRect(m_hwnd, nullptr, TRUE);
+    if (filePath.empty()) {
+        Clear();
+        return;
+    }
+    if (filePath == m_currentFile && m_pendingFile.empty()) {
+        return;
+    }
+    m_pendingFile = filePath;
+    if (m_hwnd) {
+        KillTimer(m_hwnd, TIMER_PREVIEW_DEBOUNCE);
+        SetTimer(m_hwnd, TIMER_PREVIEW_DEBOUNCE, 120, nullptr);
+    }
 }
 
 void PreviewPane::Clear() {
+    m_pendingFile.clear();
     m_currentFile.clear();
+    if (m_hwnd) {
+        KillTimer(m_hwnd, TIMER_PREVIEW_DEBOUNCE);
+    }
     m_host.Unload();
-    InvalidateRect(m_hwnd, nullptr, TRUE);
+    if (m_hwnd) {
+        InvalidateRect(m_hwnd, nullptr, TRUE);
+    }
 }
 
 void PreviewPane::UpdateLayout(int x, int y, int width, int height) {
@@ -62,6 +80,25 @@ void PreviewPane::ApplyTheme() {
 
 LRESULT PreviewPane::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_TIMER: {
+        if (wParam == TIMER_PREVIEW_DEBOUNCE) {
+            KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
+            if (!m_pendingFile.empty()) {
+                m_currentFile = m_pendingFile;
+                m_pendingFile.clear();
+                m_host.LoadFile(m_currentFile);
+                InvalidateRect(hwnd, nullptr, TRUE);
+            }
+            return 0;
+        }
+        break;
+    }
+    case PreviewHandlerHost::WM_PREVIEW_IMAGE_READY: {
+        if (m_host.OnAsyncImageReady(wParam, lParam)) {
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdcScreen = BeginPaint(hwnd, &ps);

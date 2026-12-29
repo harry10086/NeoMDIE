@@ -3594,10 +3594,7 @@ void MainWindow::OnCommand(UINT cmdId) {
             for (int p = 0; p < m_multiPane.GetPaneCount(); ++p) {
                 allPanePaths.push_back(m_multiPane.GetPane(p).GetCurrentPath());
             }
-            bool ok = ScriptEngine::Get().ExecuteCommand(cmdId, activeView ? activeView->GetCurrentPath() : L"", activeView ? activeView->GetSelectedPaths() : std::vector<std::wstring>(), allPanePaths);
-            if (ok && activeView) {
-                activeView->Refresh();
-            }
+            ScriptEngine::Get().ExecuteCommand(cmdId, activeView ? activeView->GetCurrentPath() : L"", activeView ? activeView->GetSelectedPaths() : std::vector<std::wstring>(), allPanePaths);
         }
         break;
     }
@@ -3912,6 +3909,14 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         DismissQuickPopupIfActive();
         return 0;
     }
+    case ScriptEngine::WM_SCRIPT_RESULT: {
+        if (ScriptEngine::Get().OnResult(lParam)) {
+            if (FileListView* activeView = m_multiPane.GetActivePane()) {
+                activeView->Refresh();
+            }
+        }
+        return 0;
+    }
     case WM_ACTIVATE: {
         if (LOWORD(wParam) == WA_INACTIVE) {
             HWND hFoc = GetFocus();
@@ -4092,13 +4097,20 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         RECT rcToolbar = { 0, tabH, rcClient.right, tabH + toolbarH };
         FillRect(hdc, &rcToolbar, Theme::Get().BrushSurface());
 
-        HBRUSH hbr = Theme::Get().BrushBorder();
-        if (m_treeVisible) {
-            FillRect(hdc, &m_rcTreeSplitter, hbr);
+        HBRUSH hbrBg = Theme::Get().BrushBackground();
+        HPEN hPenBorder = Theme::Get().PenBorder();
+        HGDIOBJ oldPen = SelectObject(hdc, hPenBorder);
+        if (m_treeVisible && m_rcTreeSplitter.right > m_rcTreeSplitter.left) {
+            FillRect(hdc, &m_rcTreeSplitter, hbrBg);
+            MoveToEx(hdc, m_rcTreeSplitter.right - 1, m_rcTreeSplitter.top, nullptr);
+            LineTo(hdc, m_rcTreeSplitter.right - 1, m_rcTreeSplitter.bottom);
         }
-        if (m_previewVisible) {
-            FillRect(hdc, &m_rcPreviewSplitter, hbr);
+        if (m_previewVisible && m_rcPreviewSplitter.right > m_rcPreviewSplitter.left) {
+            FillRect(hdc, &m_rcPreviewSplitter, hbrBg);
+            MoveToEx(hdc, m_rcPreviewSplitter.left, m_rcPreviewSplitter.top, nullptr);
+            LineTo(hdc, m_rcPreviewSplitter.left, m_rcPreviewSplitter.bottom);
         }
+        SelectObject(hdc, oldPen);
         if (!Config::Get().lockToolbars) {
         }
         EndPaint(hwnd, &ps);
@@ -4555,6 +4567,7 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     case WM_DESTROY:
+        ScriptEngine::Get().Shutdown();
         UnregisterHotKey(m_hwnd, HOTKEY_QUICK_POPUP);
         if (m_wtsRegistered) {
             WTSUnRegisterSessionNotification(m_hwnd);

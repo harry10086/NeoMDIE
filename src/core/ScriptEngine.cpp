@@ -12,8 +12,38 @@ ScriptEngine::ScriptEngine() {
 }
 
 ScriptEngine::~ScriptEngine() {
+    Shutdown();
     if (m_hwndConsole) {
         DestroyWindow(m_hwndConsole);
+        m_hwndConsole = nullptr;
+    }
+}
+
+void ScriptEngine::Shutdown() {
+    m_hwndMain = nullptr;
+    for (auto& job : m_activeJobs) {
+        if (job) {
+            job->cancel.store(true);
+        }
+    }
+    for (auto& job : m_activeJobs) {
+        if (job && job->worker.joinable()) {
+            job->worker.join();
+        }
+    }
+    m_activeJobs.clear();
+}
+
+void ScriptEngine::ReapFinishedJobs() {
+    for (auto it = m_activeJobs.begin(); it != m_activeJobs.end(); ) {
+        if (*it && (*it)->done.load()) {
+            if ((*it)->worker.joinable()) {
+                (*it)->worker.join();
+            }
+            it = m_activeJobs.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -251,11 +281,22 @@ bool ScriptEngine::ExecuteScript(const std::wstring& filePath, const std::wstrin
         }
     }
 
+    ReapFinishedJobs();
+
     std::wstring cmd = L"cscript.exe //NoLogo \"" + scriptToRun + L"\"";
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-    HANDLE hReadPipe, hWritePipe;
-    CreatePipe(&hReadPipe, &hWritePipe, &sa, 0);
+    HANDLE hReadPipe = nullptr;
+    HANDLE hWritePipe = nullptr;
+    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+        DWORD err = GetLastError();
+        std::wstring errText = std::wstring(I18n::Get().Pick(L"脚本管道创建失败，错误代码: ", L"腳本管線建立失敗，錯誤代碼: ", L"Failed to create script pipe, error code: ", L"スクリプト パイプの作成に失敗しました。エラーコード: ")) + std::to_wstring(err);
+        Log(errText);
+        if (!tempScriptPath.empty()) {
+            DeleteFileW(tempScriptPath.c_str());
+        }
+        return false;
+    }
     SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFO si = { sizeof(si) };
@@ -270,50 +311,9 @@ bool ScriptEngine::ExecuteScript(const std::wstring& filePath, const std::wstrin
 
     CloseHandle(hWritePipe);
 
-    std::string output;
-    if (success) {
-        CloseHandle(pi.hThread);
-
-        char buffer[1024];
-        DWORD bytesRead = 0;
-        while (ReadFile(hReadPipe, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) && bytesRead > 0) {
-            buffer[bytesRead] = '\0';
-            output += buffer;
-        }
-
-        WaitForSingleObject(pi.hProcess, 5000);
-        CloseHandle(pi.hProcess);
-
-        if (!tempScriptPath.empty()) {
-            DeleteFileW(tempScriptPath.c_str());
-        }
-
-        std::wstring wOutput = Util::DecodeOutput(output);
-
-        while (!wOutput.empty() && (wOutput.back() == L'\r' || wOutput.back() == L'\n' || wOutput.back() == L' ' || wOutput.back() == L'\t')) {
-            wOutput.pop_back();
-        }
-        while (!wOutput.empty() && (wOutput.front() == L'\r' || wOutput.front() == L'\n' || wOutput.front() == L' ' || wOutput.front() == L'\t')) {
-            wOutput.erase(wOutput.begin());
-        }
-
-        if (!wOutput.empty()) {
-            Log(wOutput);
-            bool isErr = (wOutput.find(L"错误") != std::wstring::npos ||
-                          wOutput.find(L"Error") != std::wstring::npos ||
-                          wOutput.find(L"error") != std::wstring::npos ||
-                          wOutput.find(L"Exception") != std::wstring::npos ||
-                          wOutput.find(L"Fail") != std::wstring::npos ||
-                          wOutput.find(L"fail") != std::wstring::npos);
-            if (isErr) {
-                MessageBoxW(m_hwndMain, wOutput.c_str(), I18n::Get().Pick(L"脚本提示", L"腳本提示", L"Script Notice", L"スクリプト通知"),
-                            MB_OK | MB_ICONWARNING);
-            }
-        } else {
-            Log(L"脚本执行完毕。");
-        }
-    } else {
+    if (!success) {
         DWORD err = GetLastError();
+        CloseHandle(hReadPipe);
         std::wstring errText = std::wstring(I18n::Get().Pick(L"脚本启动失败，错误代码: ", L"腳本啟動失敗，錯誤代碼: ", L"Failed to start script, error code: ", L"スクリプトの起動に失敗しました。エラーコード: ")) + std::to_wstring(err);
         Log(errText);
         MessageBoxW(m_hwndMain, errText.c_str(), I18n::Get().Pick(L"脚本错误", L"腳本錯誤", L"Script Error", L"スクリプト エラー"), MB_OK | MB_ICONERROR);
@@ -321,10 +321,129 @@ bool ScriptEngine::ExecuteScript(const std::wstring& filePath, const std::wstrin
         if (!tempScriptPath.empty()) {
             DeleteFileW(tempScriptPath.c_str());
         }
+        return false;
     }
 
-    CloseHandle(hReadPipe);
-    return success != FALSE;
+    CloseHandle(pi.hThread);
+    HANDLE hProc = pi.hProcess;
+
+    auto job = std::make_unique<ScriptJob>();
+    job->id = m_nextJobId++;
+    ScriptJob* pJob = job.get();
+    HWND hwndMain = m_hwndMain;
+
+    job->worker = std::thread([pJob, hwndMain, hReadPipe, hProc, filePath, tempScriptPath]() {
+        static const size_t kMaxOutputBytes = 2 * 1024 * 1024;
+        std::string output;
+        bool truncated = false;
+        bool cancelled = false;
+        char buffer[1024];
+
+        auto drainPipe = [&]() {
+            DWORD avail = 0;
+            while (PeekNamedPipe(hReadPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD toRead = (avail < sizeof(buffer) - 1) ? avail : (DWORD)(sizeof(buffer) - 1);
+                DWORD bytesRead = 0;
+                if (!ReadFile(hReadPipe, buffer, toRead, &bytesRead, nullptr) || bytesRead == 0) {
+                    break;
+                }
+                if (output.size() < kMaxOutputBytes) {
+                    size_t remain = kMaxOutputBytes - output.size();
+                    if (bytesRead <= remain) {
+                        output.append(buffer, bytesRead);
+                    } else {
+                        output.append(buffer, remain);
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        };
+
+        for (;;) {
+            drainPipe();
+            if (pJob->cancel.load()) {
+                cancelled = true;
+                TerminateProcess(hProc, 1);
+                WaitForSingleObject(hProc, 2000);
+                break;
+            }
+            DWORD waitRes = WaitForSingleObject(hProc, 50);
+            if (waitRes == WAIT_OBJECT_0) {
+                drainPipe();
+                break;
+            }
+            if (waitRes == WAIT_FAILED) {
+                break;
+            }
+        }
+
+        CloseHandle(hProc);
+        CloseHandle(hReadPipe);
+
+        if (!tempScriptPath.empty()) {
+            DeleteFileW(tempScriptPath.c_str());
+        }
+
+        if (!cancelled && hwndMain) {
+            auto* pRes = new ScriptResult();
+            pRes->id = pJob->id;
+            pRes->filePath = filePath;
+            pRes->output = Util::DecodeOutput(output);
+            pRes->cancelled = cancelled;
+            pRes->truncated = truncated;
+            if (!PostMessageW(hwndMain, WM_SCRIPT_RESULT, 0, (LPARAM)pRes)) {
+                delete pRes;
+            }
+        }
+        pJob->done.store(true);
+    });
+
+    m_activeJobs.push_back(std::move(job));
+    return true;
+}
+
+bool ScriptEngine::OnResult(LPARAM lParam) {
+    std::unique_ptr<ScriptResult> res(reinterpret_cast<ScriptResult*>(lParam));
+    ReapFinishedJobs();
+    if (!res || res->cancelled) return false;
+
+    if (res->launchFailed) {
+        std::wstring errText = std::wstring(I18n::Get().Pick(L"脚本启动失败，错误代码: ", L"腳本啟動失敗，錯誤代碼: ", L"Failed to start script, error code: ", L"スクリプトの起動に失敗しました。エラーコード: ")) + std::to_wstring(res->launchError);
+        Log(errText);
+        MessageBoxW(m_hwndMain, errText.c_str(), I18n::Get().Pick(L"脚本错误", L"腳本錯誤", L"Script Error", L"スクリプト エラー"), MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    std::wstring wOutput = std::move(res->output);
+    while (!wOutput.empty() && (wOutput.back() == L'\r' || wOutput.back() == L'\n' || wOutput.back() == L' ' || wOutput.back() == L'\t')) {
+        wOutput.pop_back();
+    }
+    while (!wOutput.empty() && (wOutput.front() == L'\r' || wOutput.front() == L'\n' || wOutput.front() == L' ' || wOutput.front() == L'\t')) {
+        wOutput.erase(wOutput.begin());
+    }
+
+    if (res->truncated) {
+        wOutput += L"\r\n[输出过长，已截断至 2 MB]";
+    }
+
+    if (!wOutput.empty()) {
+        Log(wOutput);
+        bool isErr = (wOutput.find(L"错误") != std::wstring::npos ||
+                      wOutput.find(L"Error") != std::wstring::npos ||
+                      wOutput.find(L"error") != std::wstring::npos ||
+                      wOutput.find(L"Exception") != std::wstring::npos ||
+                      wOutput.find(L"Fail") != std::wstring::npos ||
+                      wOutput.find(L"fail") != std::wstring::npos);
+        if (isErr) {
+            MessageBoxW(m_hwndMain, wOutput.c_str(), I18n::Get().Pick(L"脚本提示", L"腳本提示", L"Script Notice", L"スクリプト通知"),
+                        MB_OK | MB_ICONWARNING);
+        }
+    } else {
+        Log(L"脚本执行完毕。");
+    }
+    return true;
 }
 
 void ScriptEngine::Log(const std::wstring& msg) {

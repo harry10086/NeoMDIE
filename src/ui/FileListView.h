@@ -227,7 +227,19 @@ private:
     std::wstring path;
     bool success = false;
     std::vector<NeoShellItem> items;
+    bool isRefresh = false;
+    bool isSlowPath = false;
+    PaneViewState savedState;
+    std::vector<std::wstring> savedSelectedPaths;
+    std::wstring savedFocusedPath;
   };
+
+  struct LocalRefreshJob {
+    std::atomic<bool> done{ false };
+    std::thread worker;
+  };
+  std::vector<std::unique_ptr<LocalRefreshJob>> m_localRefreshJobs;
+  void ReapLocalRefreshJobs(bool joinAll);
 
   std::atomic<int> m_navGeneration{0};
   bool m_isNavLoading = false;
@@ -247,6 +259,14 @@ private:
   void ClearThumbnails();
   std::shared_ptr<SharedThumbBitmap> GetThumbnail(const std::wstring& path, FILETIME modTime, uint64_t fileSize = 0);
   std::wstring GetDimensions(const std::wstring& path);
+
+  // Custom Details-view scrollbar overlay state (keeps scrollbar cleanly below header bar)
+  bool m_sbHover = false;
+  bool m_sbTrackingLeave = false;
+  bool m_sbDragging = false;
+  int m_sbDragStartY = 0;
+  int m_sbDragStartThumbY = 0;   // Screen-space thumbTop when drag began
+  int m_sbDragThumbTopWin = -1;  // Window-relative thumbTop during drag (1:1 smooth tracking)
 
   static const UINT WM_NOTIFY_DIR_CHANGED = WM_APP + 101;
   static const UINT WM_NOTIFY_FOLDER_SIZE = WM_APP + 102;
